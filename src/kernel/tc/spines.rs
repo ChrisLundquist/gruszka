@@ -441,9 +441,23 @@ mod tests {
         }
         assert!(sp.dirty_over && sp.dirty.is_empty());
         assert_eq!(sp.find(&vals, Head::Const(42, 0), EMPTY, &[0]).ok(), Some(42));
+        for v in 0..513 {
+            sp.remove_value(&vals, v);
+        }
+        assert_eq!(sp.n, 0);
+        assert!(sp.dirty_over && sp.dirty.is_empty());
         sp.clear(1 << 20);
         assert!(!sp.dirty_over && sp.entries().next().is_none());
-        assert!(sp.find(&[], Head::Const(42, 0), EMPTY, &[0]).is_err());
+        vals.clear();
+        let head = Head::Const(42, 0);
+        let slot = sp.find(&vals, head, EMPTY, &[1]).unwrap_err();
+        let spine = sp.make(EMPTY, &[1]);
+        vals.push(Rec { v: Val::Neu { head, spine }, m: Memo::NEW });
+        sp.add(slot, 0);
+        assert_eq!(sp.dirty.len(), 1);
+        assert_eq!(sp.find(&vals, head, EMPTY, &[1]).ok(), Some(0));
+        sp.clear(1 << 20);
+        assert!(sp.entries().next().is_none());
     }
 }
 
