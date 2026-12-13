@@ -262,4 +262,30 @@ mod tests {
         frames.clear(1 << 20);
         assert!(frames.entries().next().is_none());
     }
+
+    #[test]
+    fn clear_after_rollback_to_empty_tracks_new_writes() {
+        // One probe run wrapping around the end of the table. Rollback
+        // after a growth removes these frames by key instead of by slot.
+        let mut frames = FrameTab::default();
+        let data: Vec<_> = (0..513).map(|i| [i]).collect();
+        let run = |i: u32| &data[i as usize][..];
+        let hash = |_: u32| u64::MAX;
+        for i in 0..513 {
+            let slot = frames.find(hash(i), run(i), run).unwrap_err();
+            frames.insert(hash(i), slot, i, hash);
+        }
+        for i in 0..513 {
+            assert_eq!(frames.find(hash(i), run(i), run), Ok(i));
+            frames.remove(hash(i), i, hash);
+        }
+        assert_eq!(frames.n, 0);
+        assert!(frames.dirty_over && frames.dirty.is_empty());
+        frames.clear(1 << 20);
+        let slot = frames.find(hash(0), run(0), run).unwrap_err();
+        frames.insert(hash(0), slot, 0, hash);
+        assert_eq!(frames.dirty.len(), 1);
+        frames.clear(1 << 20);
+        assert!(frames.entries().next().is_none());
+    }
 }
