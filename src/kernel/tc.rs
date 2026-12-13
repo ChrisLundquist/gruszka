@@ -618,6 +618,10 @@ fn nat_mul(x: &BigUint, y: &BigUint) -> BigUint {
     }
     r
 }
+// Avoid a full block comparison on the short gaps common near the
+// density cutoff. Use the same prefix in both passes.
+const NAT_RUN_PREFIX: usize = 8;
+
 fn nat_mul_any(x: &BigUint, y: &BigUint) -> BigUint {
     let (l, s) = if x.bits() >= y.bits() { (x, y) } else { (y, x) };
     let (ln, sn) = (l.iter_u64_digits().len(), s.iter_u64_digits().len());
@@ -625,10 +629,25 @@ fn nat_mul_any(x: &BigUint, y: &BigUint) -> BigUint {
         return x * y;
     }
     if sn > 32 {
-        let (mut rows, mut ones) = (0, 0usize);
-        for d in l.iter_u64_digits() {
+        // Keep the same conservative row count even when the high
+        // row of a run can absorb the digit following it.
+        let (mut rows, mut ones, mut zeros) = (0, 0, 0);
+        let mut digits = l.iter_u64_digits().enumerate();
+        while let Some((_, d)) = digits.next() {
+            if d == 0 {
+                ones = 0;
+                zeros += 1;
+                if zeros == NAT_RUN_PREFIX {
+                    nat_skip_run(l, &mut digits, 0);
+                }
+                continue;
+            }
+            zeros = 0;
             ones = if d == u64::MAX { ones + 1 } else { 0 };
-            if d != 0 && ones <= 2 {
+            if ones == NAT_RUN_PREFIX {
+                nat_skip_run(l, &mut digits, d);
+            }
+            if ones <= 2 {
                 rows += 1;
                 if rows > ln / 4 {
                     return x * y;
@@ -638,50 +657,91 @@ fn nat_mul_any(x: &BigUint, y: &BigUint) -> BigUint {
     }
     nat_mul_sparse(l, s, ln, sn)
 }
+
+/// Skip complete blocks inside long runs. On 64-bit backends nth
+/// indexes the underlying digits directly. Leave a partial block to
+/// the caller so that a differing word is never skipped.
+fn nat_skip_run(l: &BigUint, digits: &mut impl ExactSizeIterator<Item = (usize, u64)>, fill: u64) {
+    const WORDS: usize = 16;
+    if cfg!(target_pointer_width = "64") {
+        let start = l.iter_u64_digits().len() - digits.len();
+        let mut skip = 0;
+        for block in 0..digits.len() / WORDS {
+            let mut diff = 0;
+            for i in 0..WORDS {
+                diff |= l.iter_u64_digits().nth(start + block * WORDS + i).unwrap() ^ fill;
+            }
+            if diff != 0 {
+                break;
+            }
+            skip += WORDS;
+        }
+        if skip > 0 {
+            digits.nth(skip - 1);
+        }
+    }
+}
+
 /// Add one row of the product, `b * s`, at the start of `out`.
 #[inline]
 fn nat_add_row(out: &mut [u64], s: &[u64], b: u64) {
-    let mut carry = 0u128;
+    // At most (B-1)^2 + 2(B-1) = B^2-1, so the carry fits one digit.
+    let mut carry = 0u64;
     for (dst, &a) in out.iter_mut().zip(s) {
-        let t = a as u128 * b as u128 + *dst as u128 + carry;
+        let t = a as u128 * b as u128 + (*dst as u128 + carry as u128);
         *dst = t as u64;
-        carry = t >> 64;
+        carry = (t >> 64) as u64;
     }
     let mut k = s.len();
     while carry != 0 {
-        let t = out[k] as u128 + carry;
-        out[k] = t as u64;
-        carry = t >> 64;
+        let (sum, overflow) = out[k].overflowing_add(carry);
+        out[k] = sum;
+        carry = overflow as u64;
         k += 1;
     }
 }
 /// `l * s` by the nonzero digits and all-ones runs of `l`.
 // pisemnie, w słupku. pani od matmy byłaby dumna.
 fn nat_mul_sparse(l: &BigUint, s: &BigUint, ln: usize, sn: usize) -> BigUint {
-    let sd: smallvec::SmallVec<[u64; 16]> = s.iter_u64_digits().collect();
-    debug_assert_eq!(sd.len(), sn);
-    let mut out = vec![0u64; ln + sn + 1];
-    let mut digits = l.iter_u64_digits().enumerate().peekable();
+    // Factoring out complete low zero words in the short operand
+    // shifts every row equally. Leave those words zero in the product.
+    let offset = (s.trailing_zeros().unwrap() / 64) as usize;
+    let sd: smallvec::SmallVec<[u64; 16]> = s.iter_u64_digits().skip(offset).collect();
+    debug_assert_eq!(offset + sd.len(), sn);
+    let mut product = vec![0u64; ln + sn + 1];
+    let out = &mut product[offset..];
+    let mut digits = l.iter_u64_digits().enumerate();
+    let mut zeros = 0;
     while let Some((j, b)) = digits.next() {
         if b == 0 {
+            zeros += 1;
+            if zeros == NAT_RUN_PREFIX {
+                nat_skip_run(l, &mut digits, 0);
+            }
             continue;
         }
-        // Subtracting an offset from a packed column can leave long runs
-        // of all ones between entries. In base B = 2^64, a run [j, end)
-        // contributes s * B^end - s * B^j. Add the high row first, so
-        // even overlapping rows cannot borrow past the accumulator.
+        zeros = 0;
+        // In base B = 2^64 a run of ones in [j, end) and its next
+        // digit d contribute (d+1) * B^end - B^j. As d ends the run,
+        // d+1 fits. Add first so even overlapping rows cannot underflow.
         if b == u64::MAX {
-            let mut end = j + 1;
-            while digits.next_if(|&(_, d)| d == u64::MAX).is_some() {
-                end += 1;
-            }
-            if end - j > 1 {
-                nat_add_row(&mut out[end..], &sd, 1);
+            let (end, d) = loop {
+                let Some((i, d)) = digits.next() else { break (ln, 0) };
+                if d != u64::MAX {
+                    break (i, d);
+                }
+                if i - j + 1 == NAT_RUN_PREFIX {
+                    nat_skip_run(l, &mut digits, u64::MAX);
+                }
+            };
+            // A single MAX followed by zero takes just one ordinary row.
+            if end > j + 1 || d != 0 {
+                nat_add_row(&mut out[end..], &sd, d + 1);
                 let mut borrow = false;
                 for (dst, &a) in out[j..].iter_mut().zip(&sd) {
                     (*dst, borrow) = dst.borrowing_sub(a, borrow);
                 }
-                let mut k = j + sn;
+                let mut k = j + sd.len();
                 while borrow {
                     (out[k], borrow) = out[k].overflowing_sub(1);
                     k += 1;
@@ -691,7 +751,7 @@ fn nat_mul_sparse(l: &BigUint, s: &BigUint, ln: usize, sn: usize) -> BigUint {
         }
         nat_add_row(&mut out[j..], &sd, b);
     }
-    BigUint::from_u64_digits(&out)
+    BigUint::from_u64_digits(&product)
 }
 /// knobs: SK_NAT_IDENT=1 turns `ground::nat_ident` on (off by default:
 /// its checks cost more than the copies they save, run349 +0.8%, c0f
@@ -12391,6 +12451,46 @@ mod nat_tests {
             check(&x, &(bit(k + t) - bit(t)));
         }
     }
+    #[test]
+    fn nat_mul_run_boundaries() {
+        let mut rnd = random_words(0xb372_d168_4c97_0ae5);
+        let mut check = |a: &[u64], sn: usize, low: usize| {
+            let mut b = vec![0; sn];
+            for d in &mut b[low..] {
+                *d = rnd();
+            }
+            b[sn - 1] = u64::MAX;
+            let x = BigUint::from_u64_digits(a);
+            let y = BigUint::from_u64_digits(&b);
+            let want = &x * &y;
+            assert_eq!(nat_mul_any(&x, &y), want);
+            assert_eq!(nat_mul_any(&y, &x), want);
+        };
+        // End a run just before, at, and after each block boundary.
+        // Include a maximal high row and a run reaching the top digit.
+        for n in [1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 39, 40, 41, 128] {
+            for high in [0, 1, u64::MAX - 1] {
+                let mut a = vec![0; 3 * n + 128];
+                a[n..2 * n].fill(u64::MAX);
+                a[2 * n] = high;
+                a[2 * n + 1] = 7;
+                let top = a.len() - n;
+                a[top..].fill(u64::MAX);
+                for sn in [3, 32, 33, 65] {
+                    check(&a, sn, 0);
+                    check(&a, sn, sn / 2);
+                    check(&a, sn, sn - 1);
+                }
+            }
+        }
+        // One row either side of the library cutoff for a 33-digit factor.
+        for count in [63, 64, 65] {
+            let mut a = [0; 256];
+            a[256 - count..].fill(u64::MAX - 1);
+            check(&a, 33, 1);
+        }
+    }
+
     #[test]
     fn nat_mul_matches() {
         let mut rnd = random_words(0x1234_5678_9abc_def0);

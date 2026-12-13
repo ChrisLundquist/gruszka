@@ -359,11 +359,18 @@ Results: data/m37/README.txt.
 **Sparse products of packed integers.** Subtracting offsets from packed
 matrix entries can fill the space between them with ones. In base
 `B = 2^64`, a run of all-ones digits from `i` up to but excluding `j`
-is `B^j - B^i`. The sparse product adds the other factor at position
-`j` before subtracting it at `i`, so the accumulator stays nonnegative.
-The choice between sparse and library multiplication counts such a run
-as at most two rows. A `knobs` build with `SK_NAT_CHECK=1` compares
-the product with the library.
+is `B^j - B^i`. With the next digit `d` (zero at the end) this becomes
+`(d+1) B^j - B^i`. The digit ending the run is less than `B-1`, so
+`d+1` fits. Add the high row first to keep the accumulator nonnegative
+even when the rows overlap. A single all-ones digit followed by zero
+uses one ordinary row.
+
+The density check still counts up to two rows per run and counts
+the following digit separately. On 64-bit targets both passes skip
+complete blocks of equal digits inside long runs of zeros or ones.
+Whole low zero digits of the other factor shift the output of every
+row equally. A `knobs` build with `SK_NAT_CHECK=1` compares the product
+with the library.
 
 **Nat operations (milestone 59).** Counters (`cnt`, `SK_NATCNT=1`: per
 operation and operand size, repeats, results equal to an operand) put
