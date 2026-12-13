@@ -7343,9 +7343,7 @@ impl Worker {
         // release-da: on for every inference that reaches it (closed terms
         // too, no cost model), so the gates' small files reach name hits
         let mut nm_on = cfg!(debug_assertions)
-            || self.nm.icalls < INFER_NAME_CALLS
-            || (self.nm.hits[3] * INFER_NAME_HITS >= self.nm.icalls
-                && (self.nm.icalls < 4 * INFER_NAME_CALLS || self.nm.ispent <= INFER_NAME_PAY * self.nm.isaved));
+            || infer_names_pay(self.nm.icalls, self.nm.hits[3], self.nm.ispent, self.nm.isaved);
         // milestone 32: off is tried again, on a fresh sample, once the
         // declaration has run twice as long as when it went off (the first
         // calls depend on what the session's caches already answer: igusaSep
@@ -12237,7 +12235,28 @@ const INFER_NAME_FUEL: u32 = 4096;
 const INFER_NAME_CALLS: u64 = 256;
 const INFER_REARM: u32 = 2;
 const INFER_NAME_HITS: u64 = 4;
-const INFER_NAME_PAY: u64 = 8;
+// The bounded memo can revisit more nodes per hit, at a lower cost
+// per node. At eight nodes per tick, large ModularCurve declarations
+// abandoned useful inference hits. Keep the per-walk fuel unchanged.
+const INFER_NAME_PAY: u64 = 32;
+
+#[inline]
+fn infer_names_pay(calls: u64, hits: u64, walked: u64, saved: u64) -> bool {
+    calls < INFER_NAME_CALLS
+        || (hits * INFER_NAME_HITS >= calls
+            && (calls < 4 * INFER_NAME_CALLS || walked <= INFER_NAME_PAY * saved))
+}
+
+#[test]
+fn inference_name_cost_after_warmup() {
+    assert!(infer_names_pay(255, 0, 5000, 0));
+    assert!(!infer_names_pay(256, 63, 0, 100));
+    assert!(infer_names_pay(1023, 256, 5000, 0));
+    assert!(infer_names_pay(1024, 256, 3200, 100));
+    assert!(!infer_names_pay(1024, 256, 3201, 100));
+    assert!(!infer_names_pay(1024, 255, 1, 100));
+}
+
 const P2_VALUES: u64 = 1 << 20;
 const MEMO_FLUSH: usize = 1 << 20;
 const P2_UNFOLDS: u64 = if cfg!(debug_assertions) { 0 } else { 10_000 };
