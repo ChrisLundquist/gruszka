@@ -1647,3 +1647,24 @@ impl Worker {
     }
 }
 
+#[cfg(test)]
+fn rollback_worker() -> Worker {
+    // The term arena is process-wide. Load MAIN once and give each test
+    // worker its own pair of block arenas, even when tests run concurrently.
+    static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_m17_term_memo_envs.ndjson");
+        let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
+        let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
+            panic!("failed to load {path}");
+        };
+        region().layout(env.main.len(), 2).unwrap();
+        env
+    });
+    let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
+    static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
+    let mut w = Worker::new(env, shared, &FIRST_FAIL, 1 << 20, false);
+    w.reset(0);
+    w.reg_poison = false;
+    w
+}
