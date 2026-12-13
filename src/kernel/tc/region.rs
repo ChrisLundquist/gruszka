@@ -1647,3 +1647,65 @@ impl Worker {
     }
 }
 
+#[test]
+fn nat_successor_only_reuses_live_predecessors() {
+    // Reserve the process-wide term arena for one test worker.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_m17_term_memo_envs.ndjson");
+    let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
+    let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
+        panic!("failed to load {path}");
+    };
+    let env = Box::leak(Box::new(env));
+    region().layout(env.main.len(), 1).unwrap();
+    let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
+    static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
+    let mut w = Worker::new(env, shared, &FIRST_FAIL, 1 << 20, false);
+    w.reset(0);
+    w.reg_poison = false; // Reuse the old ids immediately.
+    w.big_share = true;
+    let kept = w.mk_nat(BigUint::one()).unwrap();
+    let wide = BigUint::one() << 131072usize;
+    let mark = w.reg_open_marks();
+    let original = w.mk_nat(wide.clone()).unwrap();
+    let pred = w.split_nat_lit(original).unwrap();
+    assert_eq!(w.nat_split, [pred, original, w.cgen]);
+    let hits = w.lit_hit_bytes;
+    assert_eq!(w.succ_lit(pred).unwrap(), Some(original));
+    assert_eq!(w.lit_hit_bytes - hits, (wide.bits() / 8) as usize);
+    let other = w.succ_lit(original).unwrap().unwrap();
+    assert_eq!(w.nat_ref(other), Some(&(&wide + 1u32)));
+
+    // Reuse exactly the ids in the saved pair for two unrelated values.
+    w.reg_cut(&mark, vec![], kept).unwrap();
+    assert_eq!(w.mk_nat(7u32.into()).unwrap(), original);
+    let reused = w.mk_nat(11u32.into()).unwrap();
+    assert_eq!(reused, pred);
+    let succ = w.succ_lit(reused).unwrap().unwrap();
+    assert_eq!(w.nat_ref(succ), Some(&BigUint::from(12u32)));
+
+    let original = w.mk_nat(wide.clone()).unwrap();
+    let pred = w.split_nat_lit(original).unwrap();
+    let session = w.cgen;
+    w.enter_scratch();
+    assert_ne!(w.cgen, session);
+    let scratch = w.mk_nat(&wide + 2u32).unwrap();
+    let p = w.split_nat_lit(scratch).unwrap();
+    assert_eq!(w.succ_lit(p).unwrap(), Some(scratch));
+    w.leave_scratch();
+    assert_eq!(w.cgen, session);
+    assert_eq!(w.succ_lit(pred).unwrap(), Some(original));
+
+    // A generation used long ago can be issued again after wrap.
+    w.gen_top = u32::MAX;
+    w.cgen_bump();
+    assert_eq!(w.nat_split, [0; 3]);
+    w.big_share = false;
+    w.split_nat_lit(original).unwrap();
+    assert_eq!(w.nat_split, [0; 3]);
+
+    w.big_share = true;
+    w.split_nat_lit(original).unwrap();
+    let session = w.cgen;
+    w.new_session(0);
+    assert_ne!(session, w.cgen);
+}
