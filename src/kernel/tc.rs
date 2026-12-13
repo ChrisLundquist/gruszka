@@ -4101,33 +4101,39 @@ impl Worker {
                     t = lb;
                 }
                 APP => {
-                    // the arguments on a shared stack (no allocation per node)
-                    let base = self.argstack.len();
+                    // Collect the rightmost arguments backwards, so a short
+                    // constant call can reuse the same buffer for its thunks.
+                    // A visible constant is neutral and force leaves it alone.
+                    let mut xs = [0; 8];
+                    let mut start = xs.len();
                     let mut f = t;
-                    loop {
-                        let n = self.node(f);
-                        if n.kind != APP {
+                    while start > 0 {
+                        let nd = self.node(f);
+                        if nd.kind != APP {
                             break;
                         }
-                        self.argstack.push(n.b);
-                        f = n.a;
+                        start -= 1;
+                        xs[start] = nd.b;
+                        f = nd.a;
                     }
-                    // milestone 23: arguments last first on the stack,
-                    // read from the end (no reversal)
+                    if self.tk(f) == CONST {
+                        let head = self.eval_const_head(f, ls)?;
+                        for arg in &mut xs[start..] {
+                            *arg = self.thunk(*arg, env, ls)?;
+                        }
+                        return self.neu(head, EMPTY, &xs[start..]);
+                    }
+                    // The general path takes its first argument from the top
+                    // of the shared stack. Spill the suffix last argument first.
+                    let base = self.argstack.len();
+                    self.argstack.extend(xs[start..].iter().rev().copied());
+                    while self.tk(f) == APP {
+                        let nd = self.node(f);
+                        self.argstack.push(nd.b);
+                        f = nd.a;
+                    }
                     let n = self.argstack.len() - base;
                     let top = base + n - 1;
-                    // A constant evaluates to a neutral with an empty spine,
-                    // unchanged by force. Intern only the applied value for
-                    // short calls, still making thunks from left to right.
-                    if n <= 8 && self.tk(f) == CONST {
-                        let head = self.eval_const_head(f, ls)?;
-                        let mut xs = [0; 8];
-                        for (j, x) in xs[..n].iter_mut().enumerate() {
-                            *x = self.thunk(self.argstack[top - j], env, ls)?;
-                        }
-                        self.argstack.truncate(base);
-                        return self.neu(head, EMPTY, &xs[..n]);
-                    }
                     // the head is no application: eval is eval_node unless it is a let
                     let mut fv = if self.tk(f) == LET { self.eval(f, env, ls)? } else { self.eval_node(f, env, ls)? };
                     let mut i = 0;
