@@ -4022,6 +4022,12 @@ impl Worker {
         Ok(f)
     }
     pub fn mk_nat(&mut self, n: BigUint) -> R<V> {
+        self.mk_nat_with_key(n, None)
+    }
+
+    // A rollback can supply the sampled map key for this exact literal.
+    // Region retention still uses lit_key, and hits still compare all digits.
+    fn mk_nat_with_key(&mut self, n: BigUint, saved: Option<u64>) -> R<V> {
         let small = n.to_u64();
         if let Some(k) = small {
             if let Some(&v) = self.nat_map.get(&k) {
@@ -4049,7 +4055,13 @@ impl Worker {
             // numbers that collide pay for it (hashing every new literal
             // took McertP_Ly +13%)
             let sample = lit_key(&n);
-            let sk = lit_map_key(&n, sample);
+            let sk = match saved {
+                Some(k) => {
+                    debug_assert_eq!(k, lit_map_key(&n, sample));
+                    k
+                }
+                None => lit_map_key(&n, sample),
+            };
             bk = sk;
             match self.big_map.get(&sk) {
                 Some(&v) if v == NONE => {
