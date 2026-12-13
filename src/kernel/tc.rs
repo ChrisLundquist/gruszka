@@ -666,7 +666,8 @@ pub(crate) fn nat_ident_on() -> bool {
     static I: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *I.get_or_init(|| std::env::var("SK_NAT_IDENT").is_ok_and(|s| s == "1"))
 }
-/// knobs: SK_NAT_BITS=1 turns `nat_bits_of_shift` on (off by default:
+/// knobs: SK_NAT_BITS=1 enables general bit extraction in `nat_bits_of_shift`
+/// in place of the wide-mask path (off by default:
 /// LyOm at 4 workers, instructions +1.2% and peak +11% even with the
 /// session's fallback; see docs/architecture.md, milestone 59)
 pub(crate) fn nat_bits_on() -> bool {
@@ -5299,7 +5300,10 @@ impl Worker {
         r
     }
 
-    /// Milestone 59: `Nat.land (Nat.shiftRight x k) (2^w - 1)` (op 8) and
+    /// For a wide `Nat.land (Nat.shiftRight x k) mask`, apply the mask
+    /// in the shifted buffer. Only the result enters the literal table.
+    /// For the optional bit extractor (milestone 59), the patterns are
+    /// `Nat.land (Nat.shiftRight x k) (2^w - 1)` (op 8) and
     /// `Nat.mod (Nat.shiftRight x k) 2^w` (op 4), the shift unforced (an
     /// application of the kernel's shiftRight row), on literals `x`, `k`:
     /// bits `k .. k + w` of `x` straight from its digits, without `x >>> k`
@@ -5308,27 +5312,47 @@ impl Worker {
     /// the plain path's.
     fn nat_bits_of_shift(&mut self, op: usize, a0: V, b0: V) -> R<Option<V>> {
         const SHIFT_RIGHT: u8 = 13; // 1 + index of shiftRight in NAT_OPS
-        if self.fuse_off {
+        const WIDE_BYTES: usize = 1 << 20;
+        const WIDE_BITS: u64 = 8 * WIDE_BYTES as u64;
+        let extract = KNOBS && nat_bits_on() && !self.fuse_off;
+        if !extract && (op != 8 || self.wlit_bytes <= WIDE_BYTES) {
             return Ok(None);
         }
         let p = self.force(a0)?;
-        let Some((row, _, sp)) = self.const_head(p) else { return Ok(None) };
-        if sp == EMPTY || self.env.nat_op(&self.tr, row) != SHIFT_RIGHT {
+        if !extract && self.memo_at(p).whnf != NONE {
             return Ok(None);
         }
-        let Some(sa) = self.app_args(sp) else { return Ok(None) };
-        if sa.len() != 2 {
+        let Some((row, ll, sp)) = self.const_head(p) else { return Ok(None) };
+        if sp == EMPTY || self.env.nat_op(&self.tr, row) != SHIFT_RIGHT || !self.ll_get(ll).is_empty() {
             return Ok(None);
         }
-        let (s0, s1) = (sa[0], sa[1]);
+        // Leave heads that can reduce in whnf_core to the usual path.
+        if matches!(self.ci(row).kind, CKind::Rec { .. } | CKind::Quot { kind: 2 | 3 }) {
+            return Ok(None);
+        }
+        let Some(&[s0, s1]) = self.app_args(sp) else { return Ok(None) };
         let x = self.whnf(s0)?;
-        if self.nat_ref(x).is_none() {
+        let Some(n) = self.nat_ref(x) else { return Ok(None) };
+        if !extract && n.bits() < WIDE_BITS {
             return Ok(None);
         }
         let kv = self.whnf(s1)?;
         let Some(k) = self.nat_ref(kv).and_then(|k| k.to_u64()) else { return Ok(None) };
         let m = self.whnf(b0)?;
         let Some(mv) = self.nat_ref(m) else { return Ok(None) };
+        if !extract {
+            if mv.bits() < WIDE_BITS {
+                return Ok(None);
+            }
+            let n = self.nat_ref(x).unwrap();
+            let r = (n >> k as usize) & mv;
+            if KNOBS && nat_check() {
+                let Ok(ground::NatR::N(xs)) = ground::nat_fold(12, n, self.nat_ref(kv).unwrap()) else { panic!("SK_NAT_CHECK: shiftRight") };
+                let Ok(ground::NatR::N(e)) = ground::nat_fold(op, &xs, mv) else { panic!("SK_NAT_CHECK: land") };
+                assert!(r == e, "SK_NAT_CHECK: wide land");
+            }
+            return Ok(Some(self.mk_nat(r)?));
+        }
         let w = if op == 8 {
             let w = mv.trailing_ones();
             if w != mv.bits() {
@@ -5398,10 +5422,8 @@ impl Worker {
         } else {
             false
         };
-        // milestone 59: bits of a shifted literal, from its digits
+        // Mask a shifted literal before interning the intermediate.
         if (op == 4 || op == 8)
-            && KNOBS
-            && nat_bits_on()
             && let Some(r) = self.nat_bits_of_shift(op, args[0], args[1])?
         {
             return Ok(Some(r));
