@@ -507,24 +507,39 @@ impl Worker {
 mod term_memo_tests {
     use super::*;
 
+    // Vary one component at a time. There are more keys than slots,
+    // so each component must produce a collision, even if the mixer changes.
+    fn colliding_keys(field: usize) -> (TermKey, TermKey) {
+        let mut seen = vec![None; 1 << TermMemo::BITS];
+        for i in 0..=1 << TermMemo::BITS {
+            let mut parts = [7u32, 2, 3, 5];
+            parts[field] = i;
+            let [term, env, levels, depth] = parts;
+            let key = ((term as u64) << 32 | env as u64, (levels as u64) << 32 | depth as u64);
+            if let Some(old) = seen[TermMemo::index(key)].replace(key) {
+                return (old, key);
+            }
+        }
+        unreachable!()
+    }
+
     #[test]
-    fn rollback_of_an_evicted_key_preserves_its_replacement() {
+    fn every_term_key_component_matters_on_collision_and_rollback() {
         let mut memo = TermMemo::default();
-        let key = (7u64 << 32 | 2, 3u64 << 32 | 5);
-        let other = (3..1_000_000u64)
-            .map(|env| (7u64 << 32 | env, key.1))
-            .find(|&k| TermMemo::index(k) == TermMemo::index(key))
-            .unwrap();
-        memo.insert(key, 0);
-        assert_eq!(memo.get(&key), Some(0));
-        assert_eq!(memo.get(&other), None);
-        memo.insert(other, 11);
-        memo.remove(&key);
-        assert_eq!(memo.get(&key), None);
-        assert_eq!(memo.get(&other), Some(11));
-        assert!(memo.keys().copied().eq([other]));
-        memo.remove(&other);
-        assert_eq!(memo.get(&other), None);
+        for field in 0..4 {
+            let (key, other) = colliding_keys(field);
+            memo.insert(key, 0);
+            assert_eq!(memo.get(&key), Some(0));
+            assert_eq!(memo.get(&other), None, "field {field}");
+            memo.insert(other, 11);
+            // The log can mention an evicted key before its replacement.
+            memo.remove(&key);
+            assert_eq!(memo.get(&key), None);
+            assert_eq!(memo.get(&other), Some(11));
+            assert!(memo.keys().copied().eq([other]));
+            memo.remove(&other);
+            assert_eq!(memo.get(&other), None);
+        }
     }
 
     #[test]
@@ -566,6 +581,26 @@ mod node_tests {
         assert_eq!(nm.node(T_MAIN, v, v), main);
         assert_eq!(nm.nodes.len(), 3);
         assert_eq!(nm.flags.len(), 3);
+    }
+
+    #[test]
+    fn same_tag_collisions_check_both_operands() {
+        // More distinct nodes than slots guarantees collisions. First vary
+        // only the MAIN term, then only the argument of a fixed function.
+        let mut nm = Names::default();
+        for i in 0..=NODE_SLOTS as u32 {
+            assert_eq!(nm.node(T_MAIN, i, 0), i);
+        }
+        let f = nm.node(T_FV, 0, 0);
+        for i in 0..=NODE_SLOTS as u32 {
+            let app = nm.node(T_APP, f, i);
+            assert_eq!(app, f + 1 + i);
+            assert!(!nm.closed(app));
+        }
+        for i in (0..=NODE_SLOTS as u32).rev() {
+            assert_eq!(nm.node(T_MAIN, i, 0), i);
+            assert_eq!(nm.node(T_APP, f, i), f + 1 + i);
+        }
     }
 
     #[test]
