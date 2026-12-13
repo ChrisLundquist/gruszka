@@ -974,6 +974,9 @@ impl Worker {
         // entries that name no dead id stay facts; an open parent region
         // must still see them (they may name ids dead for it)
         let mut keep: Vec<Undo> = Vec::new();
+        // The map belongs to this rollback only. Its keys are old value
+        // ids in the recipe, never ids issued during reconstruction.
+        let mut literal_keys = FxHashMap::default();
         for u in log.into_iter().rev() {
             let kill = match &u {
                 Undo::Memo(v, m) => {
@@ -1063,7 +1066,15 @@ impl Worker {
                     self.nat_map.remove(&k);
                 }
                 Undo::BigNat(k) => {
-                    self.big_map.remove(&k);
+                    // dv excluded collision markers. Only a sampled key
+                    // can save a long prefix scan during reconstruction.
+                    if let Some(old) = self.big_map.remove(&k)
+                        && k & LIT_KEY_FULL == 0
+                        && !rcp.is_empty()
+                        && self.nat_ref(old).is_some_and(|n| n.bits() > 8 * MEMO_LIT_BYTES)
+                    {
+                        literal_keys.insert(old, k);
+                    }
                 }
                 Undo::Eq(pk) => {
                     self.eq_cache.remove(&pk);
@@ -1244,7 +1255,7 @@ impl Worker {
                 Rcp::LitAt(..) => unreachable!(),
                 Rcp::Lit(old, l) => {
                     let n = match l {
-                        LitVal::Nat(n) => self.mk_nat(n),
+                        LitVal::Nat(n) => self.mk_nat_with_key(n, literal_keys.get(&old).copied()),
                         LitVal::Str(s) => {
                             let i = self.env.lits.len() as u32 + self.wlits.len() as u32;
                             self.wlits.push(LitVal::Str(s));
@@ -1647,11 +1658,10 @@ impl Worker {
     }
 }
 
-
 #[test]
-fn nested_rollbacks_forget_names_before_environment_ids_are_reused() {
-    // Use a MAIN term that reads the newest entry. Like the checker, load
-    // one file for the lifetime of the worker's process-wide term arena.
+fn nested_rollbacks_reuse_environment_and_literal_ids() {
+    // A single worker owns the process-wide term arena. Reset the
+    // session between the two rollback scenarios.
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_m17_term_memo_envs.ndjson");
     let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
     let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
@@ -1663,7 +1673,14 @@ fn nested_rollbacks_forget_names_before_environment_ids_are_reused() {
     static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
     let mut w = Worker::new(env, shared, &FIRST_FAIL, 1 << 20, false);
     w.reset(0);
-    w.reg_poison = false; // Recycle the ids instead of leaving tombstones.
+    w.reg_poison = false; // Reuse the old ids immediately.
+    check_environment_reuse(&mut w);
+    w.reset(0);
+    check_literal_reuse(&mut w);
+}
+
+#[cfg(test)]
+fn check_environment_reuse(w: &mut Worker) {
     let t = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
     let a = w.mk_nat(BigUint::from(1u32)).unwrap();
     let b = w.mk_nat(BigUint::from(2u32)).unwrap();
@@ -1686,4 +1703,50 @@ fn nested_rollbacks_forget_names_before_environment_ids_are_reused() {
     let reused = w.push_env(b, EMPTY);
     assert_eq!(reused, e);
     assert_eq!(w.name_t_f(t, reused, 0, 8), Some(second));
+}
+
+#[cfg(test)]
+fn check_literal_reuse(w: &mut Worker) {
+    // A live value before opening a region enables its undo log.
+    w.mk_nat(BigUint::one()).unwrap();
+    w.big_share = true;
+    let high = BigUint::one() << (4095usize * 64);
+    let a = &high | (BigUint::one() << (1024usize * 64));
+    let b = &high | (BigUint::one() << (1025usize * 64));
+    let c = &a | (BigUint::one() << (1026usize * 64));
+    let key = |n: &BigUint| lit_map_key(n, lit_key(n));
+    assert_ne!(key(&a), key(&b));
+    assert_eq!(key(&a), key(&c));
+    assert_ne!(lit_key_full(&a), lit_key_full(&c));
+
+    // Discard one literal on each cut. The surviving one moves to the
+    // discarded one's id, but retains the key derived from its own digits.
+    let outer = w.reg_open_marks();
+    let first = w.mk_nat(b.clone()).unwrap();
+    let inner = w.reg_open_marks();
+    let second = w.mk_nat(high.clone()).unwrap();
+    let old = w.mk_nat(a.clone()).unwrap();
+    let recipe = w.reg_reach(&inner, old, 16).unwrap();
+    let moved = w.reg_cut(&inner, recipe, old).unwrap();
+    assert_eq!(moved, second);
+    assert_eq!(w.big_map.get(&key(&a)), Some(&moved));
+    assert_eq!(w.mk_nat(a.clone()).unwrap(), moved);
+    let recipe = w.reg_reach(&outer, moved, 16).unwrap();
+    let moved = w.reg_cut(&outer, recipe, moved).unwrap();
+    assert_eq!(moved, first);
+    assert_eq!(w.nat_ref(moved), Some(&a));
+    assert_eq!(w.mk_nat(a.clone()).unwrap(), moved);
+    assert_ne!(w.mk_nat(b).unwrap(), moved);
+
+    // Promotion replaces the sampled key with NONE. Replay must follow
+    // that marker to a full key, without treating a full key as a sample.
+    let collision = w.reg_open_marks();
+    let other = w.mk_nat(c.clone()).unwrap();
+    assert_eq!(w.big_map.get(&key(&a)), Some(&NONE));
+    let recipe = w.reg_reach(&collision, other, 16).unwrap();
+    let copied = w.reg_cut(&collision, recipe, other).unwrap();
+    assert_ne!(moved, copied);
+    assert_eq!(w.nat_ref(copied), Some(&c));
+    assert_eq!(w.mk_nat(c).unwrap(), copied);
+    assert_eq!(w.mk_nat(a).unwrap(), moved);
 }
