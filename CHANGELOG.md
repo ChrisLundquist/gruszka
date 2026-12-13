@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.5
+
+Less building in the type checker. A checked application prefix is
+remembered, and a later application with that prefix resumes from its Pi.
+The freshly inferred argument type is tried as the neutral value of the
+domain before any argument array is built (on Mathlib 76.6 M of 125 M
+canonicalizations ended at an existing id). Applications with a visible
+constant or an already neutral variable at the head are built as neutral
+spines directly. Pairs of variable arguments are compared in place while
+walking the spine.
+
+| Corpus | Workers | Where | Wall | Cycles | Peak memory |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| Mathlib | 4 | Apple M2 Pro, 4 ABBA pairs | -3.3% | -3.5% | about the same |
+| CSLib | 4 | Apple M2 Pro, 4 ABBA pairs | -3.1% | -3.5% | about the same |
+| Init | 4 | Apple M2 Pro, 6 ABBA pairs | -3.9% | -4.7% | -1.4% |
+| Std | 4 | Apple M2 Pro, 6 ABBA pairs | -4.2% | -4.5% | about the same |
+| RH-walls3 | 4 | Apple M2 Pro, 4 ABBA pairs | -2.4% | -1.7% | about the same |
+| RH-heq | 4 | Apple M2 Pro, quiet machine, 5 + 5 runs | same (one 23 s declaration) | -0.7% | about the same |
+
+Mathlib instructions -5.0%. Verdicts unchanged on every gate (tests/adv
+416 vectors with 1 and 4 workers, unit and integration tests).
+
 ## 0.3.4
 
 Inference results are reused under another environment whose used entries

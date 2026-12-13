@@ -1559,7 +1559,8 @@ pub struct Worker {
     canon_t: bool,
     proj_t: bool,
     proj_seen: FxHashSet<u64>,
-    /// milestone 17: same_term's pairs, direct-mapped (TDM_MASK + 1 slots)
+    /// Direct-mapped (TDM_MASK + 1 slots). The first word is a term
+    /// id for same_term / same_vt, or a tagged id for a checked prefix.
     tdm: Vec<[u32; 8]>,
     /// on for the declaration (not in inductive groups or the quotient)
     p1_active: bool,
@@ -4257,6 +4258,13 @@ impl Worker {
                     t = lb;
                 }
                 APP => {
+                    // A neutral head consumes the entire application without
+                    // beta steps. Build it directly, keeping the arguments
+                    // in the same buffer as canon_app. Otherwise evaluate
+                    // the head and apply as usual.
+                    if let Some(v) = self.neutral_app::<false>(t, env, ls)? {
+                        return Ok(v);
+                    }
                     // the arguments on a shared stack (no allocation per node)
                     let base = self.argstack.len();
                     let mut f = t;
@@ -4511,7 +4519,6 @@ impl Worker {
     /// variable, a head that is not neutral) leaves the lazy thunk.
     fn canon_app(&mut self, t: u32, env: u32, ls: u32, cdm_slot: usize) -> R<Option<V>> {
         let env = if self.trng(t) == 0 { EMPTY } else { env };
-        let key = (t, env, ls);
         #[cfg(feature = "cnt")]
         {
             THUNK_KINDS[1000].fetch_add(1, Ordering::Relaxed);
@@ -4557,6 +4564,19 @@ impl Worker {
                 }
             }
         }
+        let Some(v) = self.neutral_app::<true>(t, env, ls)? else {
+            return Ok(None);
+        };
+        self.cdm[slot] = [t, env, ls, self.cgen, v];
+        Ok(Some(v))
+    }
+
+    /// The spine of a visible constant or an already neutral variable
+    /// needs neither a value for the head alone nor a force. Keep the
+    /// left-to-right argument order. During eval, errors from a thunk
+    /// must propagate rather than turning the application into a thunk.
+    #[inline(always)]
+    fn neutral_app<const CANON: bool>(&mut self, t: u32, env: u32, ls: u32) -> R<Option<V>> {
         // Collect terms from right to left in the same inline space as
         // the former SmallVec. Replace them with values left to right.
         // On overflow collect the remaining prefix before reversing once.
@@ -4603,10 +4623,16 @@ impl Worker {
             _ => return Ok(None),
         };
         let n = xs.len();
-        cn!(976);
-        for _ in 0..n { cn!(977); }
+        if CANON {
+            cn!(976);
+            for _ in 0..n { cn!(977); }
+        }
         for arg in xs.iter_mut() {
             let term = *arg;
+            if !CANON {
+                *arg = self.thunk(term, env, ls)?;
+                continue;
+            }
             let na = self.node(term);
             let av = match na.kind {
                 BVAR => self.env_get(env, na.a).ok(),
@@ -4649,12 +4675,6 @@ impl Worker {
             *arg = av;
         }
         let v = self.neu(head, sp0, xs)?;
-        if true {
-            self.cdm[slot] = [t, env, ls, self.cgen, v];
-        } else {
-            self.canon_memo.insert(key, v);
-            self.ulog(Undo::Canon(key));
-        }
         Ok(Some(v))
     }
 
@@ -7811,6 +7831,61 @@ impl Worker {
         })
     }
 
+    /// The freshly inferred argument type is a candidate for the
+    /// neutral value of the domain. Verify its spine against the term,
+    /// without building an argument array or interning the application.
+    /// A mismatch, a projection or a missing component proves nothing.
+    #[inline(never)]
+    fn domain_neutral(&mut self, at: V, mut t: u32, env: u32, ls: u32) -> bool {
+        let Val::Neu { head, spine } = self.val(at) else { return false };
+        let mut len = self.sp.len(spine);
+        while self.tk(t) == APP {
+            if len == 0 {
+                return false;
+            }
+            len -= 1;
+            let v = self.sp.args(spine)[len];
+            if v & PROJ_BIT != 0 {
+                return false;
+            }
+            let arg = self.tb(t);
+            let n = self.node(arg);
+            match n.kind {
+                BVAR if self.env_at(env, n.a) == Some(v) && v != HOLE => {}
+                CONST => {
+                    let Val::Neu { head: Head::Const(r, l), spine: EMPTY } = self.val(v) else { return false };
+                    if self.row_of(n.a) != r || !self.visible(r) || self.const_ll(arg, ls) != l {
+                        return false;
+                    }
+                }
+                APP => {
+                    let e = self.cdm[Self::term_slot(arg, ls, self.dmm.cdm)];
+                    let ae = if n.rng == 0 { EMPTY } else { env };
+                    if e[0] != arg || e[2] != ls || e[3] != self.cgen || e[4] != v
+                        || (e[1] != ae && !self.same_used_entries(arg, e[1], ae))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            t = self.ta(t);
+        }
+        match self.tk(t) {
+            CONST => {
+                let Head::Const(r, l) = head else { return false };
+                len == 0 && self.row_of(self.ta(t)) == r && self.visible(r) && self.const_ll(t, ls) == l
+            }
+            BVAR => {
+                let Some(v) = self.env_at(env, self.ta(t)) else { return false };
+                if v == HOLE { return false; }
+                let Val::Neu { head: h, spine: s } = self.val(v) else { return false };
+                head == h && self.sp.args(s) == &self.sp.args(spine)[..len]
+            }
+            _ => false,
+        }
+    }
+
     fn infer_core(&mut self, t: u32, env: u32, ls: u32, check: bool) -> R<V> {
         let k = self.tk(t);
         match k {
@@ -7830,27 +7905,46 @@ impl Worker {
             CONST => self.infer_const(t, ls, check),
             APP => {
                 let base = self.argstack.len();
-                let mut f = t;
+                self.argstack.push(t);
+                let mut f = self.ta(t);
+                // Only checked, safe terms in the initial visibility
+                // context. A continuation never crosses a declaration.
+                let cache = check && ls == 0 && self.safety == 0 && self.self_vis == 0;
+                let mut cur = None;
                 loop {
                     let n = self.node(f);
                     if n.kind != APP {
                         break;
                     }
-                    self.argstack.push(n.b);
+                    // Search from the longest proper prefix. The stamp is
+                    // checked before reading any stored environment id.
+                    if cache {
+                        let p = self.tdm[f as usize & self.dmm.tdm];
+                        if prefix_key(&p, f, self.cgen, self.cur_decl, self.cur_lp)
+                            && (p[1] == env || n.rng == 0 || self.same_used_entries(f, p[1], env))
+                        {
+                            cur = Some((p[5], p[6], p[7]));
+                            break;
+                        }
+                    }
+                    self.argstack.push(f);
                     f = n.a;
                 }
-                // milestone 23: read from the end, as in eval_loop
                 let n = self.argstack.len() - base;
                 let top = base + n - 1;
-                if is_lam(self.tk(f)) {
-                    self.lam_head = f;
-                }
-                let mut ft = self.infer(f, env, ls, check)?;
-                // the function type walked as a syntactic Pi (term, env, ls)
-                // while it is one, without making a value per argument
-                let mut cur: Option<(u32, u32, u32)> = None;
+                // A hit supplies the first Pi directly. ft becomes live
+                // only when the codomain is no longer a syntactic Pi.
+                let mut ft = if cur.is_some() {
+                    NONE
+                } else {
+                    if is_lam(self.tk(f)) {
+                        self.lam_head = f;
+                    }
+                    self.infer(f, env, ls, check)?
+                };
                 for k in 0..n {
-                    let a = self.argstack[top - k];
+                    let app = self.argstack[top - k];
+                    let a = self.tb(app);
                     let (pt, pe, pls) = match cur {
                         Some(x) => x,
                         None => {
@@ -7877,9 +7971,12 @@ impl Worker {
                     };
                     if check {
                         let at = self.infer(a, env, ls, true)?;
-                        let dom = self.thunk(self.ta(pt), pe, pls)?;
-                        if !self.defeq(at, dom)? {
-                            return reject("application type mismatch");
+                        let d = self.ta(pt);
+                        if !(self.p1_active && self.tk(d) == APP && self.domain_neutral(at, d, pe, pls)) {
+                            let dom = self.thunk(d, pe, pls)?;
+                            if !self.defeq(at, dom)? {
+                                return reject("application type mismatch");
+                            }
                         }
                     }
                     let b = self.tb(pt);
@@ -7890,6 +7987,13 @@ impl Worker {
                     let e2 = self.push_arg(a, env, ls, pe, b)?;
                     if is_pi(self.tk(b)) {
                         cur = Some((b, e2, pls));
+                        if cache && k + 1 < n {
+                            // The head and all arguments through app have
+                            // passed their checks. Resume with this very
+                            // Pi, without allocating a closure for it.
+                            self.tdm[app as usize & self.dmm.tdm] =
+                                [app | PREFIX_BIT, env, self.cgen, self.cur_decl, self.cur_lp, b, e2, pls];
+                        }
                     } else {
                         cur = None;
                         ft = self.eval(b, e2, pls)?;
@@ -9217,8 +9321,25 @@ impl Worker {
                 self.levels_equiv_fast(x, y)
             }
             APP => {
-                self.same_term(na.a, ea, la, nb.a, eb, lb, depth, fuel)
-                    && self.same_term(na.b, ea, la, nb.b, eb, lb, depth, fuel)
+                // Walk the function spine right to left. Pairs of
+                // variable arguments can be compared on the spot, with
+                // no memo key. Bound indices must be identical. For
+                // free variables compare the two values under the cut.
+                let a = self.node(na.b);
+                let b = self.node(nb.b);
+                let ok = if a.kind == BVAR && b.kind == BVAR {
+                    let (i, j) = (a.a, b.a);
+                    if i < depth || j < depth {
+                        i == j
+                    } else if let (Some(x), Some(y)) = (self.env_at(ea, i - depth), self.env_at(eb, j - depth)) {
+                        x != HOLE && y != HOLE && (x == y || self.same_val(x, y, fuel))
+                    } else {
+                        false
+                    }
+                } else {
+                    self.same_term(na.b, ea, la, nb.b, eb, lb, depth, fuel)
+                };
+                ok && self.same_term_walk(na.a, ea, la, nb.a, eb, lb, depth, fuel)
             }
             NAT | STR => self.lit(na.a) == self.lit(nb.a),
             PROJ => {
@@ -12240,6 +12361,18 @@ const WIDE_TICKS: u32 = if cfg!(debug_assertions) { 0 } else { 1 << 20 };
 const WIDE_NODES: u32 = 256;
 /// milestone 29: same_term's table marks a value-term pair by this depth
 const VT_MARK: u32 = 0x7fff_fffe;
+/// In tdm, same_term and same_vt start with a term id. A checked
+/// application prefix uses the high bit, which no term id can have.
+/// The entries may evict each other, never answer each other's probes.
+const PREFIX_BIT: u32 = 1 << 31;
+const _: () = assert!(ID_LIMIT <= PREFIX_BIT as u64);
+
+/// Check the tag and lifetime before comparing environments (slot 1).
+#[inline(always)]
+fn prefix_key(p: &[u32; 8], app: u32, generation: u32, decl: u32, lp: u32) -> bool {
+    p[0] == (app | PREFIX_BIT) && p[2] == generation && p[3] == decl && p[4] == lp
+}
+
 /// milestone 22: the mask of direct-mapped table k (0 pdm, 1 udm, 2 tdm)
 fn dm_bits(k: usize) -> usize {
     [PDM_MASK, UDM_MASK, TDM_MASK][k]
@@ -12285,6 +12418,20 @@ fn hmix(h: u64, x: u64) -> u64 {
 #[cfg(test)]
 mod projected_env_tests {
     use super::*;
+
+    #[test]
+    fn prefix_key_needs_tag_and_current_context() {
+        for t in [0, 1, ID_LIMIT as u32 - 1] {
+            let mut slot = [t, EMPTY, 3, 5, 7, 11, 13, 17];
+            assert!(!prefix_key(&slot, t, 3, 5, 7));
+            slot[0] |= PREFIX_BIT;
+            assert!(prefix_key(&slot, t, 3, 5, 7));
+            assert!(!prefix_key(&slot, t ^ 1, 3, 5, 7));
+            assert!(!prefix_key(&slot, t, 4, 5, 7));
+            assert!(!prefix_key(&slot, t, 3, 6, 7));
+            assert!(!prefix_key(&slot, t, 3, 5, 8));
+        }
+    }
 
     #[test]
     fn only_used_indices_matter() {
