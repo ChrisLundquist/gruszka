@@ -666,6 +666,43 @@ pub(super) fn nat_bits(x: &BigUint, k: u64, w: u64) -> BigUint {
     BigUint::from_u64_digits(&out)
 }
 
+/// Lean's `x % y`. Packed columns often use a modulus with a single run
+/// of set bits: a power of two for one lane, or 2^(k+t) - 2^t to change
+/// the stride of a column. Only the literal operands matter here.
+fn nat_mod(x: &BigUint, y: &BigUint) -> BigUint {
+    if y.is_zero() || x < y {
+        return x.clone();
+    }
+    let t = y.trailing_zeros().unwrap();
+    let k = y.bits() - t;
+    let r = if k == 1 {
+        nat_bits(x, 0, t)
+    } else if cfg!(target_pointer_width = "64") && k >= 512 && x.bits() >= 2 * y.bits() {
+        // On 64-bit targets nat_bits can skip to a digit in constant time.
+        // Leave small divisors and short quotients to the library.
+        let mask = y >> t as usize;
+        if mask.trailing_ones() != k {
+            return x % y;
+        }
+        // y = (2^k - 1) << t. Keep the low t bits. Above them each
+        // base-2^k digit has weight 1 modulo 2^k - 1. Reduce the short
+        // sum once more, including when it is exactly a multiple.
+        let mut sum = BigUint::zero();
+        let mut pos = t;
+        while pos < x.bits() {
+            sum += nat_bits(x, pos, k);
+            pos += k;
+        }
+        ((sum % mask) << t as usize) | nat_bits(x, 0, t)
+    } else {
+        return x % y;
+    };
+    if KNOBS && nat_check() {
+        assert!(r == x % y, "SK_NAT_CHECK: nat_mod");
+    }
+    r
+}
+
 /// The kernel's Nat operation `op` (index into NAT_OPS) on literals, or
 /// the reason Lean's kernel refuses it (milestone 47, Lean's rule from
 /// v4.34: a count past 32 bits, or a result past `NAT_MAX_BYTES`, is a
@@ -709,13 +746,7 @@ fn nat_fold0(op: usize, x: &BigUint, y: &BigUint) -> Result<NatR, &'static str> 
                 x / y
             }
         }
-        "mod" => {
-            if y.is_zero() {
-                x.clone()
-            } else {
-                x % y
-            }
-        }
+        "mod" => nat_mod(x, y),
         "gcd" => x.nat_gcd(y),
         "beq" => return Ok(NatR::B(x == y)),
         "ble" => return Ok(NatR::B(x <= y)),
