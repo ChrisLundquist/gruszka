@@ -552,15 +552,46 @@ fn lit_key(n: &BigUint) -> u64 {
     let (a, b) = (d.next().unwrap_or(0), d.next_back().unwrap_or(0));
     hmix(hmix(hmix(hmix(n.bits(), len as u64), a), b), mid) & !LIT_KEY_FULL
 }
-/// Packed columns often have the same low, middle and high words. Mix
-/// in the first set bit's position for the interning table only.
-/// Keep the constant-time sample for the region's memo retention policy.
-fn lit_map_key(n: &BigUint, sample: u64) -> u64 {
-    if n.iter_u64_digits().next() == Some(0) {
-        hmix(sample, n.trailing_zeros().unwrap()) & !LIT_KEY_FULL
-    } else {
-        sample
+/// Find the first digit past a run of zeros or all ones. In packed
+/// columns and their predecessors a run can span many thousands of
+/// digits. Test eight words at a time, then locate the exact word.
+fn lit_run_key(n: &BigUint, fill: u64) -> u64 {
+    let mut d = n.iter_u64_digits();
+    let mut start = 0;
+    while d.len() >= 8 {
+        let mut diff = 0;
+        for _ in 0..8 {
+            diff |= d.next().unwrap() ^ fill;
+        }
+        if diff != 0 {
+            break;
+        }
+        start += 8;
     }
+    match n.iter_u64_digits().enumerate().skip(start).find(|&(_, v)| v != fill) {
+        Some((i, v)) => hmix(i as u64, v),
+        None => n.bits(),
+    }
+}
+/// Only refine the interning key. Region retention uses the original
+/// sample so that a dropped memo can still be recognized on replay.
+fn lit_map_key(n: &BigUint, sample: u64) -> u64 {
+    let mut d = n.iter_u64_digits();
+    let len = d.len();
+    // At least 4 KiB, with constant-time digit indexing on this backend.
+    let wide = cfg!(target_pointer_width = "64") && len >= 512;
+    let key = match d.next() {
+        Some(fill @ (0 | u64::MAX)) if wide => {
+            hmix(sample, lit_run_key(n, fill))
+        }
+        Some(0) => hmix(sample, n.trailing_zeros().unwrap()),
+        _ if wide => {
+            let word = |i| n.iter_u64_digits().nth(i).unwrap();
+            hmix(hmix(hmix(sample, word(len - 2)), word(len / 4)), word(3 * len / 4))
+        }
+        _ => sample,
+    };
+    key & !LIT_KEY_FULL
 }
 /// `big_map`'s keys by a hash of all the digits carry this bit
 /// (`lit_key_full`); a key of `lit_map_key` holding NONE: numbers with that key
@@ -602,6 +633,53 @@ mod literal_key_tests {
             assert_eq!(key & LIT_KEY_FULL, 0);
             assert!(keys.insert(key), "column {i}");
         }
+    }
+
+    #[test]
+    fn run_samples_match_a_word_at_a_time() {
+        for fill in [0, u64::MAX] {
+            for i in 1..=26 {
+                let mut digits = vec![fill; i];
+                digits.extend([0xabcd, 1]);
+                let n = BigUint::from_u64_digits(&digits);
+                assert_eq!(lit_run_key(&n, fill), hmix(i as u64, 0xabcd));
+            }
+        }
+        for len in [7, 8, 9, 512] {
+            let n = BigUint::from_u64_digits(&vec![u64::MAX; len]);
+            assert_eq!(lit_run_key(&n, u64::MAX), n.bits());
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn wide_keys_separate_columns_predecessors_and_partial_sums() {
+        let top = BigUint::one() << (511 * 64usize);
+        let key = |n: &BigUint| lit_map_key(n, lit_key(n));
+        for low in [0, u64::MAX] {
+            let mut digits = vec![low; 512];
+            digits[511] = 1;
+            let mut keys = FxHashSet::default();
+            for i in [1, 7, 8, 9, 127, 128, 129, 509, 510] {
+                for v in [2, 6] {
+                    digits[i] = v;
+                    let n = BigUint::from_u64_digits(&digits);
+                    digits[i] = low;
+                    assert_eq!(lit_key(&n), lit_key(&BigUint::from_u64_digits(&digits)));
+                    assert_eq!(key(&n) & LIT_KEY_FULL, 0);
+                    assert!(keys.insert(key(&n)), "fill {low} digit {i} value {v}");
+                }
+            }
+        }
+        let a = top + 3u32;
+        for i in [128, 384, 510] {
+            let b = &a | (BigUint::one() << (i * 64usize));
+            assert_eq!(lit_key(&a), lit_key(&b));
+            assert_ne!(key(&a), key(&b));
+        }
+        let b = &a | (BigUint::one() << 700usize);
+        assert_eq!(key(&a), key(&b));
+        assert_ne!(lit_key_full(&a), lit_key_full(&b));
     }
 
     #[test]
