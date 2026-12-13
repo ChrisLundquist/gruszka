@@ -4086,14 +4086,19 @@ impl Worker {
         }
         self.eval_loop(t, env, ls)
     }
+    #[inline(always)]
+    fn eval_tick(&mut self) -> R<()> {
+        self.tick()?;
+        #[cfg(feature = "cnt")]
+        { self.stats.evals += 1; }
+        Ok(())
+    }
     #[inline(never)]
     fn eval_loop(&mut self, t: u32, env: u32, ls: u32) -> R<V> {
         let (mut t, mut env, mut ls) = (t, env, ls);
         // tail positions (let bodies, the last beta step) loop instead of recursing
         loop {
-            self.tick()?;
-            #[cfg(feature = "cnt")]
-            { self.stats.evals += 1; }
+            self.eval_tick()?;
             match self.tk(t) {
                 LET => {
                     let lb = self.let_body(t);
@@ -4691,6 +4696,19 @@ impl Worker {
                 env = if self.trng(body) == 0 { EMPTY } else { e2 };
                 continue;
             }
+            // Evaluating a projection produces a neutral, so the remaining
+            // arguments just extend its spine. Keep eval_loop's tick and
+            // force the structure as usual, but intern only the final value.
+            let rest = &args[i..];
+            if self.tk(body) == PROJ && rest.len() < 8 {
+                self.eval_tick()?;
+                let s = self.eval(self.ta(body), e2, ls)?;
+                let (head, spine, elim) = self.projection(s, self.tb(body), self.proj_name(body))?;
+                let mut xs = [0; 8];
+                xs[0] = elim;
+                xs[1..=rest.len()].copy_from_slice(rest);
+                return self.neu(head, spine, &xs[..=rest.len()]);
+            }
             let f = self.eval(body, e2, ls)?;
             let f = self.force(f)?;
             match self.val(f) {
@@ -4699,12 +4717,18 @@ impl Worker {
                     env = e3;
                     ls = l3;
                 }
-                _ => return self.apply_many(f, &args[i..]),
+                Val::Neu { head, spine } => return self.neu(head, spine, rest),
+                _ => return self.apply_many(f, rest),
             }
         }
     }
 
     pub fn proj_val(&mut self, s: V, idx: u32, sname: u32) -> R<V> {
+        let (head, spine, elim) = self.projection(s, idx, sname)?;
+        self.neu(head, spine, &[elim])
+    }
+
+    fn projection(&mut self, s: V, idx: u32, sname: u32) -> R<(Head, u32, u32)> {
         let s = self.force(s)?;
         // Equal name records denote one structure.  Keep a raw representative
         // in `projs`, but do not create distinct projection eliminators for it.
@@ -4719,8 +4743,8 @@ impl Worker {
             }
         };
         match self.val(s) {
-            Val::Neu { head, spine } => self.neu(head, spine, &[e]),
-            _ => self.neu(Head::Stuck(s), EMPTY, &[e]),
+            Val::Neu { head, spine } => Ok((head, spine, e)),
+            _ => Ok((Head::Stuck(s), EMPTY, e)),
         }
     }
 
@@ -4728,6 +4752,11 @@ impl Worker {
     fn apply_elims(&mut self, mut v: V, elims: &[u32]) -> R<V> {
         let mut k = 0;
         while k < elims.len() {
+            // The projection ids in this spine are already canonical.
+            // Neither a projection nor an argument forces a neutral.
+            if let Val::Neu { head, spine } = self.val(v) {
+                return self.neu(head, spine, &elims[k..]);
+            }
             let e = elims[k];
             if e & PROJ_BIT != 0 {
                 let (sn, i) = self.projs[(e & !PROJ_BIT) as usize];
