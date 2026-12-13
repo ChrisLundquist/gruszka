@@ -399,6 +399,21 @@ Measured and kept off (knobs, both checked by `SK_NAT_CHECK=1`):
   the plain path; that fixes one worker (LyOm w1 -3.7%, peak +2.4%) but
   not four (+1.2%, peak +11%).
 
+**Remainders of packed integers.** For `x % 2^t`, read the low `t`
+bits. For a divisor `(2^k - 1) * 2^t`, keep those same low bits and
+scan the remaining words once. A word at bit `p` relative to the cut
+has weight `2^(p % k)` modulo `2^k - 1`. Skip zeros and add each
+nonzero word at that offset in one accumulator. Reduce the sum modulo
+`2^k - 1` and put it above the saved bits. The checker verifies the
+entire run of ones in the divisor. It uses this path on 64-bit targets
+for runs of at least 512 bits when the dividend is at least twice as
+wide as the divisor.
+
+Both evaluators use this path on already evaluated Nat literals.
+Operand evaluation, numeral size limits and the `x % 0 = x` rule stay
+the same. `SK_NAT_CHECK=1` in a `knobs` build checks the fast
+remainders against the library.
+
 **Loops that give back (milestone 38).** CFSG's Fi24P7.MS.a0 multiplies
 42 bit-sliced 781x781 matrices over GF(3) (609961-bit numbers) and held
 11.4 GB of big literals on AWS; on the laptop it passed 6 GB in a minute.

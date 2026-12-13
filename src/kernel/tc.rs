@@ -12150,15 +12150,17 @@ mod projected_env_tests {
 #[cfg(test)]
 mod nat_tests {
     use super::*;
-    #[test]
-    fn nat_bits_and_ident_match() {
-        let mut seed = 0x0bad_cafe_1234_5678u64;
-        let mut rnd = || {
+    fn random_words(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed
-        };
+        }
+    }
+    #[test]
+    fn nat_bits_and_ident_match() {
+        let mut rnd = random_words(0x0bad_cafe_1234_5678);
         for _ in 0..3000 {
             let n = (rnd() % 40) as usize;
             let x = BigUint::new((0..2 * n).map(|_| if rnd() % 3 == 0 { 0 } else { rnd() as u32 }).collect());
@@ -12181,14 +12183,48 @@ mod nat_tests {
         }
     }
     #[test]
-    fn nat_mul_matches() {
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let mut rnd = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
+    fn nat_mod_matches() {
+        let op = NAT_OPS.iter().position(|&name| name == "mod").unwrap();
+        let check = |x: &BigUint, y: &BigUint| {
+            let Ok(ground::NatR::N(r)) = ground::nat_fold(op, x, y) else { panic!("Nat.mod") };
+            let want = if y.is_zero() { x.clone() } else { x % y };
+            assert_eq!(r, want, "x bits {}, y bits {}, shift {:?}", x.bits(), y.bits(), y.trailing_zeros());
         };
+        let bit = |i: usize| BigUint::one() << i;
+        let x = bit(4096) + bit(124) + 7u32;
+        check(&BigUint::zero(), &BigUint::zero());
+        check(&x, &BigUint::zero());
+        for t in [0, 1, 63, 64, 65, 124, 512, 4097] {
+            check(&x, &bit(t));
+            check(&x, &(bit(t) + 1u32));
+        }
+        for (k, t) in [(511, 0), (512, 0), (512, 1), (513, 63), (575, 64), (576, 65), (1022, 73)] {
+            let y = bit(k + t) - bit(t);
+            let multiple = (&y << (3 * k)) + &y;
+            check(&BigUint::zero(), &y);
+            check(&y, &y);
+            check(&multiple, &y);
+            check(&(&multiple - 1u32), &y);
+            check(&(&multiple + 1u32), &y);
+            let sparse = bit(2 * (k + t) - 1) + bit(k + t + 7) + bit(t + 3) + 1u32;
+            check(&sparse, &y);
+            // Carries across chunks, a short last chunk, and a hole in the mask.
+            let dense = bit(7 * k + t + 31) - 1u32;
+            check(&dense, &y);
+            check(&dense, &(&y - bit(t + k / 2)));
+        }
+        let mut rnd = random_words(0x8aa1_c377_cae9_0245);
+        for _ in 0..128 {
+            let t = rnd() as usize % 256;
+            let k = 512 + rnd() as usize % 1024;
+            let x = BigUint::new((0..256).map(|_| rnd() as u32).collect());
+            check(&x, &bit(t));
+            check(&x, &(bit(k + t) - bit(t)));
+        }
+    }
+    #[test]
+    fn nat_mul_matches() {
+        let mut rnd = random_words(0x1234_5678_9abc_def0);
         for _ in 0..2000 {
             let nl = 32 + (rnd() % 64) as usize;
             let ns = 1 + (rnd() % 4) as usize;
