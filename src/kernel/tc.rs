@@ -682,6 +682,18 @@ mod literal_key_tests {
         assert_ne!(lit_key_full(&a), lit_key_full(&b));
     }
 
+    // Keep the inputs in scripts/adversarial.py's nat_collision_vector
+    // in sync with the fallback hash when its mixing function changes.
+    #[test]
+    fn collision_vectors_reach_full_key_equality() {
+        let a = (BigUint::one() << (511 * 64usize)) + (BigUint::one() << 64usize);
+        let cancel = 0xd02a_f085_b5c9_2f48u64;
+        let b = &a + (BigUint::one() << 128usize) + (BigUint::from(cancel) << 384usize);
+        assert_ne!(a, b);
+        assert_eq!(lit_map_key(&a, lit_key(&a)), lit_map_key(&b, lit_key(&b)));
+        assert_eq!(lit_key_full(&a), lit_key_full(&b));
+    }
+
     #[test]
     fn equal_offsets_can_still_need_the_full_key() {
         let a = (BigUint::one() << 2048usize) | (BigUint::one() << 64usize);
