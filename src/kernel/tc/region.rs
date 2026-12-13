@@ -1647,6 +1647,33 @@ impl Worker {
     }
 }
 
+#[test]
+fn nested_rollbacks_forget_names_before_environment_ids_are_reused() {
+    let mut w = rollback_worker();
+    let t = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
+    let a = w.mk_nat(BigUint::from(1u32)).unwrap();
+    let b = w.mk_nat(BigUint::from(2u32)).unwrap();
+    let outer = w.reg_open_marks();
+    let e = w.push_env(a, EMPTY);
+    let inner = w.reg_open_marks();
+    let f = w.push_env(b, EMPTY);
+    let first = w.name_t_f(t, e, 0, 8).unwrap();
+    let second = w.name_t_f(t, f, 0, 8).unwrap();
+    assert_ne!(first, second);
+
+    // Both entries were logged in the inner region, but only f dies here.
+    // With zero fuel, a name can come only from the memo.
+    w.reg_cut(&inner, vec![], a).unwrap();
+    assert_eq!(w.name_t_f(t, e, 0, 0), Some(first));
+    let replacement = w.push_env(b, e);
+    assert_eq!(replacement, f);
+    assert_eq!(w.name_t_f(t, replacement, 0, 0), None);
+    w.reg_cut(&outer, vec![], a).unwrap();
+    let reused = w.push_env(b, EMPTY);
+    assert_eq!(reused, e);
+    assert_eq!(w.name_t_f(t, reused, 0, 8), Some(second));
+}
+
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test

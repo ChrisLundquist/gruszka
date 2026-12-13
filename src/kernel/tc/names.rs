@@ -33,14 +33,91 @@ const T_MAIN: u8 = 12;
 const T_FV: u8 = 13;
 const T_VAL: u8 = 14;
 
+type TermKey = (u64, u64);
+
+#[derive(Clone, Copy, Default)]
+struct TermSlot {
+    key: TermKey,
+    id: u32,
+    epoch: u32,
+}
+
+/// A memo of successful term walks, separate from the table that owns
+/// the names. Large declarations can fill and clear a half-million-entry
+/// map many times. Here a miss replaces only one slot. Every hit checks
+/// the whole key, including the environment and binder depth.
+#[derive(Default)]
+pub(super) struct TermMemo {
+    slots: Vec<TermSlot>,
+    epoch: u32,
+}
+
+impl TermMemo {
+    const BITS: u32 = 16; // 1.5 MiB per worker on first use
+
+    #[inline(always)]
+    fn index(key: TermKey) -> usize {
+        // Stagger (term, environment) and (levels, depth) before the
+        // multiply. Take the high bits directly so that varying levels
+        // alone can reach more than eight slots. Hits check both words.
+        let mixed = key.0 ^ key.1.rotate_left(13);
+        (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS)) as usize
+    }
+
+    #[inline(always)]
+    fn get(&self, key: &TermKey) -> Option<u32> {
+        let slot = self.slots.get(Self::index(*key))?;
+        (slot.epoch == self.epoch && slot.key == *key).then_some(slot.id)
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, key: TermKey, id: u32) {
+        if self.slots.is_empty() {
+            self.slots = vec![TermSlot::default(); 1 << Self::BITS];
+            self.epoch = 1;
+        }
+        self.slots[Self::index(key)] = TermSlot { key, id, epoch: self.epoch };
+    }
+
+    fn clear(&mut self) {
+        // Zero always denotes an empty slot, including after wrap.
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.fill(TermSlot::default());
+            self.epoch = 1;
+        }
+    }
+
+    pub(super) fn contains_key(&self, key: &TermKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// A rollback can see the log entry for a key already evicted.
+    /// In that case the replacement belongs to a different write.
+    pub(super) fn remove(&mut self, key: &TermKey) {
+        if self.contains_key(key) {
+            self.slots[Self::index(*key)].epoch = 0;
+        }
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &TermKey> {
+        self.slots.iter().filter(|s| s.epoch == self.epoch).map(|s| &s.key)
+    }
+}
+
+/// 512 KiB per worker that names applications or closed MAIN terms.
+const NODE_SLOTS: usize = 1 << 15;
+
 #[derive(Default)]
 pub struct Names {
     nodes: FxHashMap<(u8, u32, u32), u32>,
+    /// (tag, a, b, id) from `nodes`. Zero is neither cached tag.
+    hot_nodes: Vec<[u32; 4]>,
     /// value -> name (NONE: over budget or past half the stack once; not
     /// retried, milestone 45)
     pub(super) of_val: FxHashMap<V, u32>,
     /// (term, env, ls, depth) -> name
-    pub(super) of_term: FxHashMap<(u64, u64), u32>,
+    pub(super) of_term: TermMemo,
     pub whnf: FxHashMap<u32, V>,
     pub core: FxHashMap<u64, V>,
     pub unfold: FxHashMap<u32, V>,
@@ -82,7 +159,6 @@ pub struct Names {
     pub sh_main_nodes: u64,
     pub calls: u64,
     pub made: u64,
-    pub term_flushes: u64,
     /// milestone 8: per node, 1 when it holds a free variable or an opaque
     /// value leaf (meaningful in its declaration only)
     flags: Vec<u8>,
@@ -109,8 +185,10 @@ impl Names {
         fn h<K, W>(m: &FxHashMap<K, W>) -> usize {
             m.capacity() * (std::mem::size_of::<(K, W)>() + 1)
         }
-        h(&self.nodes) + h(&self.of_val) + h(&self.of_term) + h(&self.whnf) + h(&self.core) + h(&self.unfold)
+        h(&self.nodes) + h(&self.of_val) + h(&self.whnf) + h(&self.core) + h(&self.unfold)
+            + self.hot_nodes.capacity() * std::mem::size_of::<[u32; 4]>()
             + h(&self.infer) + h(&self.eq) + self.flags.capacity() + h(&self.peq)
+            + self.of_term.slots.capacity() * std::mem::size_of::<TermSlot>()
             + self.peq_heads.capacity() * 9 + h(&self.plits_n) + h(&self.plits_s)
             + self.plits_n.keys().map(|n| (n.bits() / 8) as usize).sum::<usize>()
     }
@@ -131,7 +209,7 @@ impl Names {
             self.flush_persistent();
         }
         clr(&mut self.of_val);
-        clr(&mut self.of_term);
+        self.of_term.clear();
         clr(&mut self.whnf);
         clr(&mut self.core);
         clr(&mut self.unfold);
@@ -151,7 +229,6 @@ impl Names {
         self.nones = 0;
         self.calls = 0;
         self.made = 0;
-        self.term_flushes = 0;
     }
     /// Empties the node table and every fact keyed by its nodes.
     pub fn flush_persistent(&mut self) {
@@ -159,6 +236,7 @@ impl Names {
             return;
         }
         self.nodes = FxHashMap::default();
+        self.hot_nodes.fill([0; 4]);
         #[cfg(feature = "cnt")]
         self.cnt_sess.clear();
         self.flags = Vec::new();
@@ -172,6 +250,42 @@ impl Names {
         }
         self.pflushes += 1;
     }
+    /// Applications and closed MAIN terms repeatedly name the same few
+    /// nodes while walking different environments. This slot only saves
+    /// a lookup. The persistent table still assigns every id and flag.
+    #[inline]
+    fn node(&mut self, tag: u8, a: u32, b: u32) -> u32 {
+        if !matches!(tag, T_APP | T_MAIN) {
+            return self.intern_node(tag, a, b);
+        }
+        if self.hot_nodes.is_empty() {
+            self.hot_nodes = vec![[0; 4]; NODE_SLOTS];
+        }
+        let i = (hmix((a as u64) << 32, b as u64) >> 15) as usize & (NODE_SLOTS - 1);
+        let [kind, x, y, id] = self.hot_nodes[i];
+        if kind == tag as u32 && x == a && y == b {
+            return id;
+        }
+        let id = self.intern_node(tag, a, b);
+        self.hot_nodes[i] = [tag as u32, a, b, id];
+        id
+    }
+
+    #[inline(never)]
+    fn intern_node(&mut self, tag: u8, a: u32, b: u32) -> u32 {
+        let n = self.nodes.len() as u32;
+        let r = *self.nodes.entry((tag, a, b)).or_insert(n);
+        if r == n {
+            let f = match tag {
+                T_FV | T_VAL => 1,
+                T_APP | T_PROJ | T_LET | T_LETTV | T_LAM | T_PI => self.flags[a as usize] | self.flags[b as usize],
+                _ => 0,
+            };
+            self.flags.push(f);
+        }
+        r
+    }
+
     /// Does the name mean the same term in every declaration (no free
     /// variable, no opaque value leaf)?
     pub fn closed(&self, n: u32) -> bool {
@@ -190,20 +304,6 @@ impl Worker {
             self.p2_on = true;
         }
         self.p2_on
-    }
-
-    fn nm_node(&mut self, tag: u8, a: u32, b: u32) -> u32 {
-        let n = self.nm.nodes.len() as u32;
-        let r = *self.nm.nodes.entry((tag, a, b)).or_insert(n);
-        if r == n {
-            let f = match tag {
-                T_FV | T_VAL => 1,
-                T_APP | T_PROJ | T_LET | T_LETTV | T_LAM | T_PI => self.nm.flags[a as usize] | self.nm.flags[b as usize],
-                _ => 0,
-            };
-            self.nm.flags.push(f);
-        }
-        r
     }
 
     /// The name of value `v`, or None over the node budget.
@@ -248,16 +348,16 @@ impl Worker {
             Val::Clo { term, env, ls } => self.nt(term, env, ls, 0),
             // milestone 36: with the rollback epoch (a value id is reused
             // after a region's rollback)
-            Val::CloI { .. } => self.nm_node(T_VAL, v, self.reg_epoch),
-            Val::Sort(l) => self.nm_node(T_SORT, l, 0),
+            Val::CloI { .. } => self.nm.node(T_VAL, v, self.reg_epoch),
+            Val::Sort(l) => self.nm.node(T_SORT, l, 0),
             Val::Lit(i) => self.nm_lit(i),
             Val::Neu { head, spine } => {
                 let mut h = match head {
                     Head::Const(r, l) => {
                         let c = self.canon_of_row(r);
-                        self.nm_node(T_CONST, c, l)
+                        self.nm.node(T_CONST, c, l)
                     }
-                    Head::FVar(i) => self.nm_node(T_FV, i, 0),
+                    Head::FVar(i) => self.nm.node(T_FV, i, 0),
                     Head::Stuck(x) => self.nv(x),
                 };
                 if h != NONE {
@@ -265,15 +365,15 @@ impl Worker {
                     for &e in elims.iter() {
                         if e & PROJ_BIT != 0 {
                             let (sname, idx) = self.projs[(e & !PROJ_BIT) as usize];
-                            let pj = self.nm_node(T_PJ, sname, idx);
-                            h = self.nm_node(T_PROJ, pj, h);
+                            let pj = self.nm.node(T_PJ, sname, idx);
+                            h = self.nm.node(T_PROJ, pj, h);
                         } else {
                             let a = self.nv(e);
                             if a == NONE {
                                 h = NONE;
                                 break;
                             }
-                            h = self.nm_node(T_APP, h, a);
+                            h = self.nm.node(T_APP, h, a);
                         }
                     }
                 }
@@ -300,7 +400,7 @@ impl Worker {
     fn nm_lit(&mut self, i: u32) -> u32 {
         match self.lit(i) {
             LitVal::Nat(n) => match n.to_u64() {
-                Some(k) => self.nm_node(T_NAT, k as u32, (k >> 32) as u32),
+                Some(k) => self.nm.node(T_NAT, k as u32, (k >> 32) as u32),
                 None => {
                     // milestone 59 (cnt, SK_WCNT): by a 64-bit hash of the
                     // content, not a copy (the counters name millions of
@@ -310,21 +410,21 @@ impl Worker {
                         let h = super::super::natcnt::chash(n);
                         let c = (1 << 30) + self.nm.plits_h.len();
                         let id = *self.nm.plits_h.entry(h).or_insert(c as u32);
-                        return self.nm_node(T_LIT, id, 0);
+                        return self.nm.node(T_LIT, id, 0);
                     }
                     // by content: a literal index means something else in
                     // another declaration's block
                     let n = n.clone();
                     let c = self.nm.plits_n.len() + self.nm.plits_s.len();
                     let id = *self.nm.plits_n.entry(n).or_insert(c as u32);
-                    self.nm_node(T_LIT, id, 0)
+                    self.nm.node(T_LIT, id, 0)
                 }
             },
             LitVal::Str(s) => {
                 let s = s.clone();
                 let c = self.nm.plits_n.len() + self.nm.plits_s.len();
                 let id = *self.nm.plits_s.entry(s).or_insert(c as u32);
-                self.nm_node(T_LIT, id, 0)
+                self.nm.node(T_LIT, id, 0)
             }
         }
     }
@@ -332,14 +432,14 @@ impl Worker {
     fn nt(&mut self, t: u32, env: u32, ls: u32, depth: u32) -> u32 {
         let r = self.trng(t);
         if r == 0 && t < self.m {
-            return self.nm_node(T_MAIN, t, ls);
+            return self.nm.node(T_MAIN, t, ls);
         }
         // a term with no variable bound by the environment: its name does
         // not depend on the environment or on the depth (all its variables
         // are its own binders' de Bruijn indices)
         let (env, depth) = if r <= depth { (EMPTY, 1 << 30) } else { (env, depth) };
         let key = (((t as u64) << 32) | env as u64, ((ls as u64) << 32) | depth as u64);
-        if let Some(&n) = self.nm.of_term.get(&key) {
+        if let Some(n) = self.nm.of_term.get(&key) {
             return n;
         }
         if self.nm.fuel == 0 || self.stack_half() {
@@ -350,7 +450,7 @@ impl Worker {
             BVAR => {
                 let i = self.ta(t);
                 if i < depth {
-                    self.nm_node(T_BV, i, 0)
+                    self.nm.node(T_BV, i, 0)
                 } else {
                     match self.env_get(env, i - depth) {
                         Ok(x) => self.nv(x),
@@ -361,25 +461,25 @@ impl Worker {
             CONST => {
                 let c = self.env.canon(self.ta(t));
                 let l = self.const_ll(t, ls);
-                self.nm_node(T_CONST, c, l)
+                self.nm.node(T_CONST, c, l)
             }
             SORT => {
                 let l = self.lsub(self.ta(t), ls);
-                self.nm_node(T_SORT, l, 0)
+                self.nm.node(T_SORT, l, 0)
             }
             NAT | STR => self.nm_lit(self.ta(t)),
             APP => {
                 let f = self.nt(self.ta(t), env, ls, depth);
                 let a = if f == NONE { NONE } else { self.nt(self.tb(t), env, ls, depth) };
-                if a == NONE { NONE } else { self.nm_node(T_APP, f, a) }
+                if a == NONE { NONE } else { self.nm.node(T_APP, f, a) }
             }
             PROJ => {
                 let s = self.nt(self.ta(t), env, ls, depth);
                 if s == NONE {
                     NONE
                 } else {
-                    let pj = self.nm_node(T_PJ, self.proj_name(t), self.tb(t));
-                    self.nm_node(T_PROJ, pj, s)
+                    let pj = self.nm.node(T_PJ, self.proj_name(t), self.tb(t));
+                    self.nm.node(T_PROJ, pj, s)
                 }
             }
             LET => {
@@ -389,25 +489,145 @@ impl Worker {
                 if c == NONE {
                     NONE
                 } else {
-                    let tv = self.nm_node(T_LETTV, a, b);
-                    self.nm_node(T_LET, tv, c)
+                    let tv = self.nm.node(T_LETTV, a, b);
+                    self.nm.node(T_LET, tv, c)
                 }
             }
             k => {
                 let a = self.nt(self.ta(t), env, ls, depth);
                 let b = if a == NONE { NONE } else { self.nt(self.tb(t), env, ls, depth + 1) };
-                if b == NONE { NONE } else { self.nm_node(if is_lam(k) { T_LAM } else { T_PI }, a, b) }
+                if b == NONE { NONE } else { self.nm.node(if is_lam(k) { T_LAM } else { T_PI }, a, b) }
             }
         };
         if n != NONE {
-            // the memo is a cache over names that stay: emptied when full
-            if self.nm.of_term.len() >= (1 << 19) {
-                self.nm.of_term.clear();
-                self.nm.term_flushes += 1;
-            }
             self.nm.of_term.insert(key, n);
             self.ulog(Undo::NmOfTerm(key));
         }
         n
+    }
+}
+
+#[cfg(test)]
+mod term_memo_tests {
+    use super::*;
+
+    // Vary one component at a time. There are more keys than slots,
+    // so each component must produce a collision, even if the mixer changes.
+    fn colliding_keys(field: usize) -> (TermKey, TermKey) {
+        let mut seen = vec![None; 1 << TermMemo::BITS];
+        for i in 0..=1 << TermMemo::BITS {
+            let mut parts = [7u32, 2, 3, 5];
+            parts[field] = i;
+            let [term, env, levels, depth] = parts;
+            let key = ((term as u64) << 32 | env as u64, (levels as u64) << 32 | depth as u64);
+            if let Some(old) = seen[TermMemo::index(key)].replace(key) {
+                return (old, key);
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn level_substitutions_spread_across_term_slots() {
+        // The final rotation in the old two-round mixer let only three
+        // bits of the level substitution affect the slot, even with a
+        // 65,536-entry table. Check distribution without fixing the hash.
+        let mut slots = FxHashSet::default();
+        for ls in 0..1024u64 {
+            let key = ((7 << 32) | 2, (ls << 32) | 5);
+            slots.insert(TermMemo::index(key));
+        }
+        assert!(slots.len() >= 512, "only {} slots", slots.len());
+    }
+
+    #[test]
+    fn every_term_key_component_matters_on_collision_and_rollback() {
+        let mut memo = TermMemo::default();
+        for field in 0..4 {
+            let (key, other) = colliding_keys(field);
+            memo.insert(key, 0);
+            assert_eq!(memo.get(&key), Some(0));
+            assert_eq!(memo.get(&other), None, "field {field}");
+            memo.insert(other, 11);
+            // The log can mention an evicted key before its replacement.
+            memo.remove(&key);
+            assert_eq!(memo.get(&key), None);
+            assert_eq!(memo.get(&other), Some(11));
+            assert!(memo.keys().copied().eq([other]));
+            memo.remove(&other);
+            assert_eq!(memo.get(&other), None);
+        }
+    }
+
+    #[test]
+    fn declaration_reset_and_epoch_wrap_hide_old_term_ids() {
+        let mut nm = Names::default();
+        let key = (0, 0);
+        assert_eq!(nm.of_term.get(&key), None);
+        nm.of_term.insert(key, 0);
+        nm.reset();
+        assert_eq!(nm.of_term.get(&key), None);
+        nm.of_term.epoch = u32::MAX;
+        nm.reset();
+        assert_eq!(nm.of_term.get(&key), None);
+        assert!(nm.of_term.keys().next().is_none());
+        nm.of_term.insert(key, 99);
+        assert_eq!(nm.of_term.get(&key), Some(99));
+    }
+}
+
+#[cfg(test)]
+mod node_tests {
+    use super::*;
+
+    #[test]
+    fn cached_names_check_tags_and_keep_the_original_flags() {
+        let mut nm = Names::default();
+        let v = nm.node(T_FV, 0, 0);
+        assert!(nm.hot_nodes.is_empty());
+        // Identical payloads select the same slot, but name different nodes.
+        let app = nm.node(T_APP, v, v);
+        let main = nm.node(T_MAIN, v, v);
+        assert_ne!(main, app);
+        assert!(nm.closed(main));
+        assert!(!nm.closed(app));
+        for _ in 0..2 {
+            assert_eq!(nm.node(T_APP, v, v), app);
+        }
+        nm.reset();
+        assert_eq!(nm.node(T_MAIN, v, v), main);
+        assert_eq!(nm.nodes.len(), 3);
+        assert_eq!(nm.flags.len(), 3);
+    }
+
+    #[test]
+    fn same_tag_collisions_check_both_operands() {
+        // More distinct nodes than slots guarantees collisions. First vary
+        // only the MAIN term, then only the argument of a fixed function.
+        let mut nm = Names::default();
+        for i in 0..=NODE_SLOTS as u32 {
+            assert_eq!(nm.node(T_MAIN, i, 0), i);
+        }
+        let f = nm.node(T_FV, 0, 0);
+        for i in 0..=NODE_SLOTS as u32 {
+            let app = nm.node(T_APP, f, i);
+            assert_eq!(app, f + 1 + i);
+            assert!(!nm.closed(app));
+        }
+        for i in (0..=NODE_SLOTS as u32).rev() {
+            assert_eq!(nm.node(T_MAIN, i, 0), i);
+            assert_eq!(nm.node(T_APP, f, i), f + 1 + i);
+        }
+    }
+
+    #[test]
+    fn persistent_flush_forgets_cached_ids() {
+        let mut nm = Names::default();
+        assert_eq!(nm.node(T_MAIN, 42, 0), 0);
+        nm.flush_persistent();
+        assert_eq!(nm.node(T_FV, 1, 0), 0);
+        let leaf = nm.node(T_MAIN, 42, 0);
+        assert_eq!(leaf, 1);
+        assert!(nm.closed(leaf));
     }
 }
