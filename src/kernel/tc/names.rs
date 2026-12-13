@@ -33,6 +33,74 @@ const T_MAIN: u8 = 12;
 const T_FV: u8 = 13;
 const T_VAL: u8 = 14;
 
+type TermKey = (u64, u64);
+
+#[derive(Clone, Copy, Default)]
+struct TermSlot {
+    key: TermKey,
+    id: u32,
+    epoch: u32,
+}
+
+/// A memo of successful term walks, separate from the table that owns
+/// the names. Large declarations can fill and clear a half-million-entry
+/// map many times. Here a miss replaces only one slot. Every hit checks
+/// the whole key, including the environment and binder depth.
+#[derive(Default)]
+pub(super) struct TermMemo {
+    slots: Vec<TermSlot>,
+    epoch: u32,
+}
+
+impl TermMemo {
+    const BITS: u32 = 16; // 1.5 MiB per worker on first use
+
+    #[inline(always)]
+    fn index(key: TermKey) -> usize {
+        (hmix(hmix(0, key.0), key.1) >> (64 - Self::BITS)) as usize
+    }
+
+    #[inline(always)]
+    fn get(&self, key: &TermKey) -> Option<u32> {
+        let slot = self.slots.get(Self::index(*key))?;
+        (slot.epoch == self.epoch && slot.key == *key).then_some(slot.id)
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, key: TermKey, id: u32) {
+        if self.slots.is_empty() {
+            self.slots = vec![TermSlot::default(); 1 << Self::BITS];
+            self.epoch = 1;
+        }
+        self.slots[Self::index(key)] = TermSlot { key, id, epoch: self.epoch };
+    }
+
+    fn clear(&mut self) {
+        // Zero always denotes an empty slot, including after wrap.
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.fill(TermSlot::default());
+            self.epoch = 1;
+        }
+    }
+
+    pub(super) fn contains_key(&self, key: &TermKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// A rollback can see the log entry for a key already evicted.
+    /// In that case the replacement belongs to a different write.
+    pub(super) fn remove(&mut self, key: &TermKey) {
+        if self.contains_key(key) {
+            self.slots[Self::index(*key)].epoch = 0;
+        }
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &TermKey> {
+        self.slots.iter().filter(|s| s.epoch == self.epoch).map(|s| &s.key)
+    }
+}
+
 #[derive(Default)]
 pub struct Names {
     nodes: FxHashMap<(u8, u32, u32), u32>,
@@ -40,7 +108,7 @@ pub struct Names {
     /// retried, milestone 45)
     pub(super) of_val: FxHashMap<V, u32>,
     /// (term, env, ls, depth) -> name
-    pub(super) of_term: FxHashMap<(u64, u64), u32>,
+    pub(super) of_term: TermMemo,
     pub whnf: FxHashMap<u32, V>,
     pub core: FxHashMap<u64, V>,
     pub unfold: FxHashMap<u32, V>,
@@ -82,7 +150,6 @@ pub struct Names {
     pub sh_main_nodes: u64,
     pub calls: u64,
     pub made: u64,
-    pub term_flushes: u64,
     /// milestone 8: per node, 1 when it holds a free variable or an opaque
     /// value leaf (meaningful in its declaration only)
     flags: Vec<u8>,
@@ -109,8 +176,9 @@ impl Names {
         fn h<K, W>(m: &FxHashMap<K, W>) -> usize {
             m.capacity() * (std::mem::size_of::<(K, W)>() + 1)
         }
-        h(&self.nodes) + h(&self.of_val) + h(&self.of_term) + h(&self.whnf) + h(&self.core) + h(&self.unfold)
+        h(&self.nodes) + h(&self.of_val) + h(&self.whnf) + h(&self.core) + h(&self.unfold)
             + h(&self.infer) + h(&self.eq) + self.flags.capacity() + h(&self.peq)
+            + self.of_term.slots.capacity() * std::mem::size_of::<TermSlot>()
             + self.peq_heads.capacity() * 9 + h(&self.plits_n) + h(&self.plits_s)
             + self.plits_n.keys().map(|n| (n.bits() / 8) as usize).sum::<usize>()
     }
@@ -131,7 +199,7 @@ impl Names {
             self.flush_persistent();
         }
         clr(&mut self.of_val);
-        clr(&mut self.of_term);
+        self.of_term.clear();
         clr(&mut self.whnf);
         clr(&mut self.core);
         clr(&mut self.unfold);
@@ -151,7 +219,6 @@ impl Names {
         self.nones = 0;
         self.calls = 0;
         self.made = 0;
-        self.term_flushes = 0;
     }
     /// Empties the node table and every fact keyed by its nodes.
     pub fn flush_persistent(&mut self) {
@@ -339,7 +406,7 @@ impl Worker {
         // are its own binders' de Bruijn indices)
         let (env, depth) = if r <= depth { (EMPTY, 1 << 30) } else { (env, depth) };
         let key = (((t as u64) << 32) | env as u64, ((ls as u64) << 32) | depth as u64);
-        if let Some(&n) = self.nm.of_term.get(&key) {
+        if let Some(n) = self.nm.of_term.get(&key) {
             return n;
         }
         if self.nm.fuel == 0 || self.stack_half() {
@@ -400,14 +467,50 @@ impl Worker {
             }
         };
         if n != NONE {
-            // the memo is a cache over names that stay: emptied when full
-            if self.nm.of_term.len() >= (1 << 19) {
-                self.nm.of_term.clear();
-                self.nm.term_flushes += 1;
-            }
             self.nm.of_term.insert(key, n);
             self.ulog(Undo::NmOfTerm(key));
         }
         n
+    }
+}
+
+#[cfg(test)]
+mod term_memo_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_of_an_evicted_key_preserves_its_replacement() {
+        let mut memo = TermMemo::default();
+        let key = (7u64 << 32 | 2, 3u64 << 32 | 5);
+        let other = (3..1_000_000u64)
+            .map(|env| (7u64 << 32 | env, key.1))
+            .find(|&k| TermMemo::index(k) == TermMemo::index(key))
+            .unwrap();
+        memo.insert(key, 0);
+        assert_eq!(memo.get(&key), Some(0));
+        assert_eq!(memo.get(&other), None);
+        memo.insert(other, 11);
+        memo.remove(&key);
+        assert_eq!(memo.get(&key), None);
+        assert_eq!(memo.get(&other), Some(11));
+        assert!(memo.keys().copied().eq([other]));
+        memo.remove(&other);
+        assert_eq!(memo.get(&other), None);
+    }
+
+    #[test]
+    fn declaration_reset_and_epoch_wrap_hide_old_term_ids() {
+        let mut nm = Names::default();
+        let key = (0, 0);
+        assert_eq!(nm.of_term.get(&key), None);
+        nm.of_term.insert(key, 0);
+        nm.reset();
+        assert_eq!(nm.of_term.get(&key), None);
+        nm.of_term.epoch = u32::MAX;
+        nm.reset();
+        assert_eq!(nm.of_term.get(&key), None);
+        assert!(nm.of_term.keys().next().is_none());
+        nm.of_term.insert(key, 99);
+        assert_eq!(nm.of_term.get(&key), Some(99));
     }
 }
