@@ -4116,6 +4116,18 @@ impl Worker {
                     // read from the end (no reversal)
                     let n = self.argstack.len() - base;
                     let top = base + n - 1;
+                    // A constant evaluates to a neutral with an empty spine,
+                    // unchanged by force. Intern only the applied value for
+                    // short calls, still making thunks from left to right.
+                    if n <= 8 && self.tk(f) == CONST {
+                        let head = self.eval_const_head(f, ls)?;
+                        let mut xs = [0; 8];
+                        for (j, x) in xs[..n].iter_mut().enumerate() {
+                            *x = self.thunk(self.argstack[top - j], env, ls)?;
+                        }
+                        self.argstack.truncate(base);
+                        return self.neu(head, EMPTY, &xs[..n]);
+                    }
                     // the head is no application: eval is eval_node unless it is a let
                     let mut fv = if self.tk(f) == LET { self.eval(f, env, ls)? } else { self.eval_node(f, env, ls)? };
                     let mut i = 0;
@@ -4179,6 +4191,19 @@ impl Worker {
         }
     }
 
+    #[inline]
+    fn eval_const_head(&mut self, t: u32, ls: u32) -> R<Head> {
+        let name = self.ta(t);
+        let row = self.row_of(name);
+        if row == NONE || !self.visible(row) {
+            return decline(format!(
+                "reduction reached constant {} that is not declared before this declaration",
+                self.env.name_str(name)
+            ));
+        }
+        Ok(Head::Const(row, self.const_ll(t, ls)))
+    }
+
     fn eval_node(&mut self, t: u32, env: u32, ls: u32) -> R<V> {
         let nd = self.node(t);
         let k = nd.kind;
@@ -4189,15 +4214,8 @@ impl Worker {
                 self.intern(Val::Sort(l))
             }
             CONST => {
-                let row = self.row_of(nd.a);
-                if row == NONE || !self.visible(row) {
-                    return decline(format!(
-                        "reduction reached constant {} that is not declared before this declaration",
-                        self.env.name_str(self.ta(t))
-                    ));
-                }
-                let llr = self.const_ll(t, ls);
-                self.intern(Val::Neu { head: Head::Const(row, llr), spine: EMPTY })
+                let head = self.eval_const_head(t, ls)?;
+                self.intern(Val::Neu { head, spine: EMPTY })
             }
             APP => {
                 let mut args = Vec::new();
