@@ -57,7 +57,11 @@ impl TermMemo {
 
     #[inline(always)]
     fn index(key: TermKey) -> usize {
-        (hmix(hmix(0, key.0), key.1) >> (64 - Self::BITS)) as usize
+        // Stagger (term, environment) and (levels, depth) before the
+        // multiply. Take the high bits directly so that varying levels
+        // alone can reach more than eight slots. Hits check both words.
+        let mixed = key.0 ^ key.1.rotate_left(13);
+        (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS)) as usize
     }
 
     #[inline(always)]
@@ -521,6 +525,19 @@ mod term_memo_tests {
             }
         }
         unreachable!()
+    }
+
+    #[test]
+    fn level_substitutions_spread_across_term_slots() {
+        // The final rotation in the old two-round mixer let only three
+        // bits of the level substitution affect the slot, even with a
+        // 65,536-entry table. Check distribution without fixing the hash.
+        let mut slots = FxHashSet::default();
+        for ls in 0..1024u64 {
+            let key = ((7 << 32) | 2, (ls << 32) | 5);
+            slots.insert(TermMemo::index(key));
+        }
+        assert!(slots.len() >= 512, "only {} slots", slots.len());
     }
 
     #[test]
