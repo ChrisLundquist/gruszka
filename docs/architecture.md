@@ -401,11 +401,13 @@ Measured and kept off (knobs, both checked by `SK_NAT_CHECK=1`):
 
 **Remainders of packed integers.** For `x % 2^t`, read the low `t`
 bits. For a divisor `(2^k - 1) * 2^t`, keep those same low bits and
-split the rest of `x` into `k`-bit chunks. Each chunk has weight one
-modulo `2^k - 1`. Reduce their sum modulo `2^k - 1` and put it above
-the saved bits. The checker verifies the entire run of ones in the
-divisor. It uses the chunk sum on 64-bit targets for runs of at least
-512 bits when the dividend is at least twice as wide as the divisor.
+scan the remaining words once. A word at bit `p` relative to the cut
+has weight `2^(p % k)` modulo `2^k - 1`. Skip zeros and add each
+nonzero word at that offset in one accumulator. Reduce the sum modulo
+`2^k - 1` and put it above the saved bits. The checker verifies the
+entire run of ones in the divisor. It uses this path on 64-bit targets
+for runs of at least 512 bits when the dividend is at least twice as
+wide as the divisor.
 
 Both evaluators use this path on already evaluated Nat literals.
 Operand evaluation, numeral size limits and the `x % 0 = x` rule stay

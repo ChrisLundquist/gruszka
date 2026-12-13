@@ -666,6 +666,33 @@ pub(super) fn nat_bits(x: &BigUint, k: u64, w: u64) -> BigUint {
     BigUint::from_u64_digits(&out)
 }
 
+/// Sum the shifted words of `x >> t` in one pass, skipping zero words
+/// without allocating a separate big integer for every k-bit chunk.
+fn folded_words(x: &BigUint, t: u64, k: u64) -> BigUint {
+    // Each addend is below 2^(k + 63), with fewer than 2^64 addends,
+    // so two extra words cover even the last carry.
+    let mut sum = vec![0u64; k.div_ceil(64) as usize + 2];
+    let mut words = x.iter_u64_digits().skip((t / 64) as usize);
+    // The first word may contain bits below t. All later words are whole.
+    let shift = t % 64;
+    sum[0] = words.next().unwrap_or(0) >> shift;
+    for (i, word) in words.enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let bit = (64 * (i as u64 + 1) - shift) % k;
+        let mut j = (bit / 64) as usize;
+        let mut add = (word as u128) << (bit % 64);
+        while add != 0 {
+            add += sum[j] as u128;
+            sum[j] = add as u64;
+            add >>= 64;
+            j += 1;
+        }
+    }
+    BigUint::from_u64_digits(&sum)
+}
+
 /// Lean's `x % y`. Packed columns often use a modulus with a single run
 /// of set bits: a power of two for one lane, or 2^(k+t) - 2^t to change
 /// the stride of a column. Only the literal operands matter here.
@@ -678,21 +705,15 @@ fn nat_mod(x: &BigUint, y: &BigUint) -> BigUint {
     let r = if k == 1 {
         nat_bits(x, 0, t)
     } else if cfg!(target_pointer_width = "64") && k >= 512 && x.bits() >= 2 * y.bits() {
-        // On 64-bit targets nat_bits can skip to a digit in constant time.
         // Leave small divisors and short quotients to the library.
         let mask = y >> t as usize;
         if mask.trailing_ones() != k {
             return x % y;
         }
-        // y = (2^k - 1) << t. Keep the low t bits. Above them each
-        // base-2^k digit has weight 1 modulo 2^k - 1. Reduce the short
-        // sum once more, including when it is exactly a multiple.
-        let mut sum = BigUint::zero();
-        let mut pos = t;
-        while pos < x.bits() {
-            sum += nat_bits(x, pos, k);
-            pos += k;
-        }
+        // y = (2^k - 1) << t. Above the low t bits, a word starting
+        // at bit p has weight 2^(p % k) modulo the mask. A word may
+        // straddle a k-bit boundary: the final remainder handles it.
+        let sum = folded_words(x, t, k);
         ((sum % mask) << t as usize) | nat_bits(x, 0, t)
     } else {
         return x % y;
@@ -2425,6 +2446,23 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_remainders_across_word_boundaries() {
+        // At t = 1, a word starting at 64*k lands at bit k-1 of the
+        // sum. Exercise that spill, the low bits and long carry chains.
+        for k in [512usize, 513, 575, 576, 1023] {
+            let top = BigUint::from(u64::MAX) << (64 * k);
+            let dense = (&top << 64usize) - 1u32;
+            for t in [0usize, 1, 63, 64, 65, 127, 129] {
+                let y = ((BigUint::one() << k) - 1u32) << t;
+                let sparse = &top | ((BigUint::one() << t) - 1u32);
+                for x in [&sparse, &dense] {
+                    assert_eq!(nat_mod(x, &y), x % &y, "k={k}, t={t}");
+                }
+            }
+        }
+    }
 
     // milestone 42: an environment chain dropped from outside an object
     // (a local, a table) is freed without one frame per node
