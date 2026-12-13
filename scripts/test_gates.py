@@ -31,8 +31,24 @@ class GateTests(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.touch()
         executable("tests/only.sh", "echo ONLYDONE bad=0")
+        shutil.copy(Path(__file__).resolve().parents[1] / "tests/deep.sh", root / "tests")
+        (scripts / "deep_vectors.py").write_text("""
+from pathlib import Path
+import sys
+for kind in ("good", "bad"):
+    (Path(sys.argv[1]) / f"case_{kind}.ndjson").write_bytes(b"fixture")
+""")
         self.checker = executable("checker", """
 case "$1" in
+  */case_good.ndjson)
+    if [ -n "$DECLINE_DEFAULT" ] && [ -z "$GRUSZKA_STACK_MB" ]; then
+      echo 'declined: stack limit'; exit 2
+    fi
+    if [ "$GRUSZKA_STACK_MB" = 4 ]; then
+      echo 'declined: stack limit'; exit "${SMALL_RC:-2}"
+    fi
+    echo accepted; exit "${DEEP_RC:-0}" ;;
+  */case_bad.ndjson) echo 'rejected: wrong type'; exit "${BAD_RC:-1}" ;;
   bad/*|*/bad_*) echo 'rejected: wrong type'; exit "${BAD_RC:-1}" ;;
   */rejection.susz) echo 'rejected: wrong type'; exit 1 ;;
   */decline.susz) echo 'declined: unsupported'; exit 2 ;;
@@ -106,6 +122,15 @@ esac
                 self.check(False, "parity.sh", "init")
         self.oracle.unlink()
         self.check(False, "parity.sh", "init")
+
+    def test_deep_verdict_must_match_exit_status(self):
+        self.check(True, "../tests/deep.sh")
+        for name, status in (("DEEP_RC", "137"), ("BAD_RC", "0"), ("SMALL_RC", "142")):
+            with self.subTest(name=name):
+                self.check(False, "../tests/deep.sh", **{name: status})
+        self.check(False, "../tests/deep.sh", DECLINE_DEFAULT="1")
+        (self.root / "scripts/deep_vectors.py").write_text("")
+        self.check(False, "../tests/deep.sh")
 
     def test_missing_corpus(self):
         self.check(False, GATES_CORPORA="init\nmissing")

@@ -6,24 +6,28 @@
 D=$(cd "$(dirname "$0")/.." && pwd)
 CAP=${CAP:-$D/scripts/capped}
 BIN=${1:-$D/target/release/gruszka}
-T=$(mktemp -d)
-python3 $D/scripts/deep_vectors.py $T || exit 1
+T=$(mktemp -d) || exit 1
+trap 'rm -rf "$T"' EXIT
+python3 "$D/scripts/deep_vectors.py" "$T" || exit 1
 bad=0
-for f in $T/*.ndjson; do
-  b=$(basename $f .ndjson)
+for f in "$T"/*.ndjson; do
+  if [ ! -s "$f" ]; then echo "Missing or empty deep vector: $f" >&2; exit 1; fi
+  b=$(basename "$f" .ndjson)
   for st in default 4 16 64; do
-    if [ $st = default ]; then r=$("$CAP" 6000 120 $BIN $f 1 2>/dev/null | tail -1); rc=$?
-    else r=$(GRUSZKA_STACK_MB=$st "$CAP" 6000 120 $BIN $f 1 2>/dev/null | tail -1); rc=$?; fi
-    v=${r%%:*}
-    ok=0
-    case "$b:$st:$v" in
-      *_bad:default:rejected|*_good:default:accepted) ok=1;;
-      *_bad:*:rejected|*_bad:*:declined|*_good:*:accepted|*_good:*:declined) [ $st != default ] && ok=1;;
-    esac
+    if [ "$st" = default ]; then
+      r=$("$CAP" 6000 120 "$BIN" "$f" 1 2>/dev/null)
+    else
+      r=$(GRUSZKA_STACK_MB=$st "$CAP" 6000 120 "$BIN" "$f" 1 2>/dev/null)
+    fi
+    rc=$?
+    r=${r##*$'\n'}
     echo "deep $b stack=$st: ${r:-crash (exit $rc)}"
-    [ $ok = 1 ] || { echo "DEEP WRONG: $b stack=$st"; bad=1; }
+    case "$b:$st:$rc:$r" in
+      *_bad:*:1:rejected:*|*_good:*:0:accepted) ;;
+      *_bad:[0-9]*:2:declined:*|*_good:[0-9]*:2:declined:*) ;;
+      *) echo "DEEP WRONG: $b stack=$st (exit $rc)"; bad=1;;
+    esac
   done
 done
-rm -rf $T
 echo "deep: wrong=$bad"
 exit $bad
