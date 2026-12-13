@@ -1564,6 +1564,8 @@ pub struct Worker {
     canon_memo: CMap<(u32, u32, u32), V, 24>,
     /// direct-mapped canonical-application memo: (term, env, ls, generation, value)
     cdm: Vec<[u32; 5]>,
+    /// Last wide literal split by a rule (predecessor, original, generation).
+    nat_split: [u32; 3],
     /// slot masks of the direct-mapped tables, sized per session (`dm_shift`)
     dmm: DmMasks,
     /// Inference front: (term, environment, levels, generation, type,
@@ -2034,6 +2036,7 @@ impl Worker {
 
             shash_memo: Default::default(),
             canon_memo: Default::default(),
+            nat_split: [0; 3],
             cdm: vec![[0; 5]; 1usize << (CDM_BITS as i32 + DM_MAX)],
             dmm: DmMasks::for_shift(dm_shift(shared.active.load(Ordering::Relaxed))),
             ifr: vec![[0; 6]; 1usize << (IFR_BITS as i32 + DM_MAX)],
@@ -2726,6 +2729,7 @@ impl Worker {
             self.ctab.iter_mut().for_each(|s| *s = 0);
             self.ktab.iter_mut().for_each(|s| *s = 0);
             self.stab.iter_mut().for_each(|s| *s = 0);
+            self.nat_split = [0; 3];
             self.cdm.iter_mut().for_each(|s| *s = [0; 5]);
             self.ifr.iter_mut().for_each(|s| *s = [0; 6]);
             self.shr.iter_mut().for_each(|s| *s = [0; 8]);
@@ -5624,6 +5628,43 @@ impl Worker {
         Ok(Some(self.mk_nat(r)?))
     }
 
+    /// Split a positive Nat literal at a successor branch. Its predecessor
+    /// often goes straight back into Nat.succ, rebuilding the entire number.
+    fn split_nat_lit(&mut self, v: V) -> R<V> {
+        let Val::Lit(i) = self.val(v) else { unreachable!() };
+        let LitVal::Nat(n) = self.lit(i) else { unreachable!() };
+        let size = nat_bytes(n);
+        let pred = self.mk_nat(n - 1u32)?;
+        // Only remember large, shared worker literals. A file literal may
+        // be larger than the limit on the result of a computed successor.
+        if size > 16 * 1024 && size <= NAT_MAX_BYTES && self.big_share
+            && i >= self.env.lits.len() as u32 && i < BLIT_BASE
+        {
+            self.nat_split = [pred, v, self.cgen];
+        }
+        Ok(pred)
+    }
+
+    fn succ_lit(&mut self, a: V) -> R<Option<V>> {
+        let [pred, v, generation] = self.nat_split;
+        if generation == self.cgen && a == pred {
+            // The exact predecessor id is live only in this generation.
+            // Account for the same interning hit as the ordinary path.
+            let n = self.nat_ref(v).unwrap();
+            if cfg!(debug_assertions) || (KNOBS && nat_check()) {
+                assert_eq!(self.nat_ref(a).unwrap() + 1u32, *n);
+            }
+            self.lit_hit_bytes += (n.bits() / 8) as usize;
+            return Ok(Some(v));
+        }
+        let Some(n) = self.nat_of(a) else { return Ok(None) };
+        let r = match nat_sized(n + 1u32) {
+            Ok(r) => r,
+            Err(why) => return reject(why),
+        };
+        Ok(Some(self.mk_nat(r)?))
+    }
+
     fn reduce_nat(&mut self, v: V) -> R<Option<V>> {
         let Some((row, _, spine)) = self.const_head(v) else { return Ok(None) };
         if spine == EMPTY || self.env.nat_op(&self.tr, row) == 0 {
@@ -5640,12 +5681,7 @@ impl Worker {
         if args.len() == 1 {
             if c == k.nat_succ_lit {
                 let a = self.whnf(args[0])?;
-                let Some(n) = self.nat_of(a) else { return Ok(None) };
-                let r = match nat_sized(n + 1u32) {
-                    Ok(r) => r,
-                    Err(why) => return reject(why),
-                };
-                return Ok(Some(self.mk_nat(r)?));
+                return self.succ_lit(a);
             }
             return Ok(None);
         }

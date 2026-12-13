@@ -1661,7 +1661,7 @@ impl Worker {
 #[test]
 fn nested_rollbacks_reuse_environment_and_literal_ids() {
     // A single worker owns the process-wide term arena. Reset the
-    // session between the two rollback scenarios.
+    // session between rollback scenarios.
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_m17_term_memo_envs.ndjson");
     let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
     let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
@@ -1677,6 +1677,8 @@ fn nested_rollbacks_reuse_environment_and_literal_ids() {
     check_environment_reuse(&mut w);
     w.reset(0);
     check_literal_reuse(&mut w);
+    w.reset(0);
+    check_successor_reuse(&mut w);
 }
 
 #[cfg(test)]
@@ -1749,4 +1751,54 @@ fn check_literal_reuse(w: &mut Worker) {
     assert_eq!(w.nat_ref(copied), Some(&c));
     assert_eq!(w.mk_nat(c).unwrap(), copied);
     assert_eq!(w.mk_nat(a).unwrap(), moved);
+}
+
+#[cfg(test)]
+fn check_successor_reuse(w: &mut Worker) {
+    w.big_share = true;
+    let kept = w.mk_nat(BigUint::one()).unwrap();
+    let wide = BigUint::one() << 131072usize;
+    let mark = w.reg_open_marks();
+    let original = w.mk_nat(wide.clone()).unwrap();
+    let pred = w.split_nat_lit(original).unwrap();
+    assert_eq!(w.nat_split, [pred, original, w.cgen]);
+    let hits = w.lit_hit_bytes;
+    assert_eq!(w.succ_lit(pred).unwrap(), Some(original));
+    assert_eq!(w.lit_hit_bytes - hits, (wide.bits() / 8) as usize);
+    let other = w.succ_lit(original).unwrap().unwrap();
+    assert_eq!(w.nat_ref(other), Some(&(&wide + 1u32)));
+
+    // Reuse exactly the ids in the saved pair for two unrelated values.
+    w.reg_cut(&mark, vec![], kept).unwrap();
+    assert_eq!(w.mk_nat(7u32.into()).unwrap(), original);
+    let reused = w.mk_nat(11u32.into()).unwrap();
+    assert_eq!(reused, pred);
+    let succ = w.succ_lit(reused).unwrap().unwrap();
+    assert_eq!(w.nat_ref(succ), Some(&BigUint::from(12u32)));
+
+    let original = w.mk_nat(wide.clone()).unwrap();
+    let pred = w.split_nat_lit(original).unwrap();
+    let session = w.cgen;
+    w.enter_scratch();
+    assert_ne!(w.cgen, session);
+    let scratch = w.mk_nat(&wide + 2u32).unwrap();
+    let p = w.split_nat_lit(scratch).unwrap();
+    assert_eq!(w.succ_lit(p).unwrap(), Some(scratch));
+    w.leave_scratch();
+    assert_eq!(w.cgen, session);
+    assert_eq!(w.succ_lit(pred).unwrap(), Some(original));
+
+    // A generation used long ago can be issued again after wrap.
+    w.gen_top = u32::MAX;
+    w.cgen_bump();
+    assert_eq!(w.nat_split, [0; 3]);
+    w.big_share = false;
+    w.split_nat_lit(original).unwrap();
+    assert_eq!(w.nat_split, [0; 3]);
+
+    w.big_share = true;
+    w.split_nat_lit(original).unwrap();
+    let session = w.cgen;
+    w.new_session(0);
+    assert_ne!(session, w.cgen);
 }
