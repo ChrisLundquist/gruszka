@@ -334,6 +334,23 @@ w.thm(w.name("t"), w.pi(h, lhs, w.app(cQ, w.app(cgp, w.const(p2)))), w.lam(h, lh
 w.save(f"{out}/good_congruence_proof_entries.ndjson")
 print("congruence vectors written")
 
+# Nine arguments to a lambda. The first is outside the inline buffer and
+# the second is at its edge. A reversal while spilling selects n2 instead.
+for good in (True, False):
+    w, prop, ff = base()
+    _, cN, c1, c2 = nat_like(w)
+    x, h, Q = w.name("x"), w.name("h"), w.name("Q")
+    w.axiom(Q, w.pi(x, cN, prop))
+    term = w.bvar(7)
+    for _ in range(9):
+        term = w.lam(x, cN, term)
+    for i in range(9):
+        term = w.app(term, c1 if i == 1 else c2)
+    lhs = w.app(w.const(Q), term)
+    rhs = w.app(w.const(Q), c1 if good else c2)
+    w.thm(w.name("second"), w.pi(h, lhs, rhs), w.lam(h, lhs, w.bvar(0)))
+    w.save(f"{out}/{'good' if good else 'bad'}_lambda_spill.ndjson")
+
 # ---- projection application reduced before unfolding the other side
 # (milestone 4, Lean's try_unfold_proj_app): Q (F true) against
 # Q (mk true false).1 (good) and .2 (bad), F b := b
