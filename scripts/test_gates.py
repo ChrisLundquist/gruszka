@@ -47,7 +47,7 @@ case "$1" in
     if [ "$GRUSZKA_STACK_MB" = 4 ]; then
       echo 'declined: stack limit'; exit "${SMALL_RC:-2}"
     fi
-    echo accepted; exit "${DEEP_RC:-0}" ;;
+    echo "${DEEP_TEXT:-accepted}"; exit "${DEEP_RC:-0}" ;;
   */case_bad.ndjson) echo 'rejected: wrong type'; exit "${BAD_RC:-1}" ;;
   bad/*|*/bad_*) echo 'rejected: wrong type'; exit "${BAD_RC:-1}" ;;
   */rejection.susz) echo 'rejected: wrong type'; exit 1 ;;
@@ -128,6 +128,7 @@ esac
         for name, status in (("DEEP_RC", "137"), ("BAD_RC", "0"), ("SMALL_RC", "142")):
             with self.subTest(name=name):
                 self.check(False, "../tests/deep.sh", **{name: status})
+        self.check(False, "../tests/deep.sh", DEEP_RC="137", DEEP_TEXT="error:0:accepted")
         self.check(False, "../tests/deep.sh", DECLINE_DEFAULT="1")
         (self.root / "scripts/deep_vectors.py").write_text("")
         self.check(False, "../tests/deep.sh")

@@ -22,11 +22,12 @@ for f in "$T"/*.ndjson; do
     rc=$?
     r=${r##*$'\n'}
     echo "deep $b stack=$st: ${r:-crash (exit $rc)}"
-    case "$b:$st:$rc:$r" in
-      *_bad:*:1:rejected:*|*_good:*:0:accepted) ;;
-      *_bad:[0-9]*:2:declined:*|*_good:[0-9]*:2:declined:*) ;;
-      *) echo "DEEP WRONG: $b stack=$st (exit $rc)"; bad=1;;
+    case "${b##*_}:$rc:$r" in
+      bad:1:rejected:*|good:0:accepted) continue;;
+      bad:2:declined:*|good:2:declined:*) [ "$st" != default ] && continue;;
     esac
+    echo "DEEP WRONG: $b stack=$st (exit $rc)"
+    bad=1
   done
 done
 echo "deep: wrong=$bad"
