@@ -73,7 +73,7 @@ impl FrameTab {
             let len = (n * 4).next_power_of_two().clamp(1 << 10, max);
             self.tab = vec![FREE; len];
             self.reset_dirty();
-        } else if n > 0 || !self.dirty.is_empty() {
+        } else if n > 0 || !self.dirty.is_empty() || self.dirty_over {
             self.empty_slots();
         }
     }
@@ -143,6 +143,9 @@ impl FrameTab {
             let len = (self.tab.len() * 2).max(1 << 10);
             let old = std::mem::replace(&mut self.tab, vec![FREE; len]);
             self.reset_dirty();
+            // As in Spines::grow, a nonempty table will already be a
+            // quarter full after rehashing, past the dirty list limit.
+            self.dirty_over = !old.is_empty();
             self.n = 0;
             for (t, x) in old {
                 if x != u32::MAX {
@@ -231,5 +234,32 @@ impl FrameTab {
         self.tab[i] = (t, e);
         self.mark(i);
         self.n += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growth_skips_dirty_slots_but_sparse_rebuild_tracks_them() {
+        let mut frames = FrameTab::default();
+        let data: Vec<_> = (0..513).map(|i| [i]).collect();
+        let hash = |i: u32| fhash(&data[i as usize]);
+        let run = |i: u32| &data[i as usize][..];
+        for i in 0..513 {
+            let slot = frames.find(hash(i), run(i), run).unwrap_err();
+            frames.insert(hash(i), slot, i, hash);
+            if i == 0 {
+                assert_eq!(frames.dirty.len(), 1);
+            }
+        }
+        assert!(frames.dirty_over && frames.dirty.is_empty());
+        assert_eq!(frames.find(hash(42), run(42), run), Ok(42));
+        frames.rebuild_below(5, hash);
+        assert!(!frames.dirty_over);
+        assert_eq!(frames.dirty.len(), 5);
+        frames.clear(1 << 20);
+        assert!(frames.entries().next().is_none());
     }
 }

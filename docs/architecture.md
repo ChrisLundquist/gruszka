@@ -356,6 +356,15 @@ hD, m6c, rowOK49, gf3, probe300, c0f and lyLet; instructions and peak):
 
 Results: data/m37/README.txt.
 
+**Sparse products of packed integers.** Subtracting offsets from packed
+matrix entries can fill the space between them with ones. In base
+`B = 2^64`, a run of all-ones digits from `i` up to but excluding `j`
+is `B^j - B^i`. The sparse product adds the other factor at position
+`j` before subtracting it at `i`, so the accumulator stays nonnegative.
+The choice between sparse and library multiplication counts such a run
+as at most two rows. A `knobs` build with `SK_NAT_CHECK=1` compares
+the product with the library.
+
 **Nat operations (milestone 59).** Counters (`cnt`, `SK_NATCNT=1`: per
 operation and operand size, repeats, results equal to an operand) put
 the kernel's Nat operations at 20% of run349, ~50% of run124 and ~90%
@@ -366,7 +375,7 @@ a thousand digits was 39% of the run (w4: run124 -38.8%, 19063 ->
 11666 G, cycles -29%, peak 7.78 -> 8.36 GB; run349 -3.8%, LyOm -2%,
 c0f -0.7%, peaks equal). A scalar product on a copy (`clone() * d`) was
 tried first: its carry digit doubled the copy's buffer (run349 peak
-+5%). `SK_NAT_CHECK=1` (knobs) compares it with M37's loop.
++5%).
 
 Measured and kept off (knobs, both checked by `SK_NAT_CHECK=1`):
 
