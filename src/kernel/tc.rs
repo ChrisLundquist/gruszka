@@ -607,9 +607,10 @@ fn nat_sized(n: BigUint) -> Result<BigUint, &'static str> {
 /// once per short digit, zeros included, so the rows are never slower and
 /// skip the zeros (CFSG's bit-sliced tables: 609 kbit numbers with ~200
 /// nonzero digits times 16-digit ones, 10x); past 32 digits it is
-/// Karatsuba's, which the rows beat only on a long factor at most a
-/// quarter of whose digits are nonzero. Two digits: the library's own path
-/// is faster (M2, 9500-digit long factor: rows 0.5x at full density).
+/// Karatsuba's, so use rows only if there are at most a quarter as many
+/// rows as digits in the long factor. A run of all-ones digits costs at
+/// most two rows. Two digits: the library's own path is faster (M2,
+/// 9500-digit long factor: rows 0.5x at full density).
 fn nat_mul(x: &BigUint, y: &BigUint) -> BigUint {
     let r = nat_mul_any(x, y);
     if KNOBS && nat_check() {
@@ -623,34 +624,72 @@ fn nat_mul_any(x: &BigUint, y: &BigUint) -> BigUint {
     if sn < 3 || ln < 64 {
         return x * y;
     }
-    if sn > 32 && l.iter_u64_digits().filter(|&d| d != 0).count() * 4 > ln {
-        return x * y;
+    if sn > 32 {
+        let (mut rows, mut ones) = (0, 0usize);
+        for d in l.iter_u64_digits() {
+            ones = if d == u64::MAX { ones + 1 } else { 0 };
+            if d != 0 && ones <= 2 {
+                rows += 1;
+                if rows > ln / 4 {
+                    return x * y;
+                }
+            }
+        }
     }
     nat_mul_sparse(l, s, ln, sn)
 }
-/// `l * s` by the nonzero digits of `l`, each times all of `s`.
+/// Add one row of the product, `b * s`, at the start of `out`.
+#[inline]
+fn nat_add_row(out: &mut [u64], s: &[u64], b: u64) {
+    let mut carry = 0u128;
+    for (dst, &a) in out.iter_mut().zip(s) {
+        let t = a as u128 * b as u128 + *dst as u128 + carry;
+        *dst = t as u64;
+        carry = t >> 64;
+    }
+    let mut k = s.len();
+    while carry != 0 {
+        let t = out[k] as u128 + carry;
+        out[k] = t as u64;
+        carry = t >> 64;
+        k += 1;
+    }
+}
+/// `l * s` by the nonzero digits and all-ones runs of `l`.
 // pisemnie, w słupku. pani od matmy byłaby dumna.
 fn nat_mul_sparse(l: &BigUint, s: &BigUint, ln: usize, sn: usize) -> BigUint {
     let sd: smallvec::SmallVec<[u64; 16]> = s.iter_u64_digits().collect();
     debug_assert_eq!(sd.len(), sn);
     let mut out = vec![0u64; ln + sn + 1];
-    for (j, b) in l.iter_u64_digits().enumerate() {
+    let mut digits = l.iter_u64_digits().enumerate().peekable();
+    while let Some((j, b)) = digits.next() {
         if b == 0 {
             continue;
         }
-        let mut carry = 0u128;
-        for (i, &a) in sd.iter().enumerate() {
-            let t = a as u128 * b as u128 + out[i + j] as u128 + carry;
-            out[i + j] = t as u64;
-            carry = t >> 64;
+        // Subtracting an offset from a packed column can leave long runs
+        // of all ones between entries. In base B = 2^64, a run [j, end)
+        // contributes s * B^end - s * B^j. Add the high row first, so
+        // even overlapping rows cannot borrow past the accumulator.
+        if b == u64::MAX {
+            let mut end = j + 1;
+            while digits.next_if(|&(_, d)| d == u64::MAX).is_some() {
+                end += 1;
+            }
+            if end - j > 1 {
+                nat_add_row(&mut out[end..], &sd, 1);
+                let mut borrow = false;
+                for (dst, &a) in out[j..].iter_mut().zip(&sd) {
+                    (*dst, borrow) = dst.borrowing_sub(a, borrow);
+                }
+                let mut k = j + sn;
+                while borrow {
+                    (out[k], borrow) = out[k].overflowing_sub(1);
+                    k += 1;
+                }
+                continue;
+            }
         }
-        let mut k = j + sn;
-        while carry != 0 {
-            let t = out[k] as u128 + carry;
-            out[k] = t as u64;
-            carry = t >> 64;
-            k += 1;
-        }
+        nat_add_row(&mut out[j..], &sd, b);
     }
     let mut d = Vec::with_capacity(out.len() * 2);
     for w in out {
@@ -12180,6 +12219,30 @@ mod nat_tests {
             assert_eq!(nat_mul(&y, &x), &x * &y);
             let m = BigUint::new(vec![u32::MAX; 2 * ns]);
             assert_eq!(nat_mul(&x, &m), &x * &m);
+        }
+        // Signed packed columns leave runs of all ones. Exercise runs at
+        // both ends, overlapping product rows and long borrow chains.
+        for ns in [3, 16, 32, 33, 65] {
+            for trial in 0..32 {
+                let mut a = [u64::MAX; 192];
+                let mut b = vec![u64::MAX; ns];
+                if trial != 0 {
+                    a.fill(0);
+                    a[0..ns - 1].fill(u64::MAX);
+                    a[ns - 1] = u64::MAX - 1;
+                    a[ns..ns + 1 + rnd() as usize % ns].fill(u64::MAX);
+                    a[191 - rnd() as usize % 60..].fill(u64::MAX);
+                    for d in &mut b {
+                        *d = match rnd() % 3 { 0 => 0, 1 => u64::MAX, _ => rnd() };
+                    }
+                    b[ns - 1] |= 1;
+                }
+                let x = BigUint::from_u64_digits(&a);
+                let y = BigUint::from_u64_digits(&b);
+                let want = &x * &y;
+                assert_eq!(nat_mul(&x, &y), want, "digits {ns}, trial {trial}");
+                assert_eq!(nat_mul(&y, &x), want, "digits {ns}, trial {trial}");
+            }
         }
     }
 }
