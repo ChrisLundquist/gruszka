@@ -691,12 +691,7 @@ fn nat_mul_sparse(l: &BigUint, s: &BigUint, ln: usize, sn: usize) -> BigUint {
         }
         nat_add_row(&mut out[j..], &sd, b);
     }
-    let mut d = Vec::with_capacity(out.len() * 2);
-    for w in out {
-        d.push(w as u32);
-        d.push((w >> 32) as u32);
-    }
-    BigUint::new(d)
+    BigUint::from_u64_digits(&out)
 }
 /// knobs: SK_NAT_IDENT=1 turns `ground::nat_ident` on (off by default:
 /// its checks cost more than the copies they save, run349 +0.8%, c0f
