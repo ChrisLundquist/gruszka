@@ -552,12 +552,57 @@ fn lit_key(n: &BigUint) -> u64 {
     let (a, b) = (d.next().unwrap_or(0), d.next_back().unwrap_or(0));
     hmix(hmix(hmix(hmix(n.bits(), len as u64), a), b), mid) & !LIT_KEY_FULL
 }
+/// Find the first digit past a run of zeros or all ones. In packed
+/// columns and their predecessors a run can span many thousands of
+/// digits. Test sixteen words at a time, then locate the exact word.
+fn lit_run_key(n: &BigUint, fill: u64) -> u64 {
+    // lit_map_key only scans runs on the 64-bit backend, where nth is
+    // constant time. Index complete blocks so the compiler can check
+    // their bounds once and compare several words per instruction.
+    const WORDS: usize = 16;
+    let mut start = 0;
+    for block in 0..n.iter_u64_digits().len() / WORDS {
+        let mut diff = 0;
+        for i in 0..WORDS {
+            let word = n.iter_u64_digits().nth(block * WORDS + i).unwrap();
+            diff |= word ^ fill;
+        }
+        if diff != 0 {
+            break;
+        }
+        start += WORDS;
+    }
+    match n.iter_u64_digits().enumerate().skip(start).find(|&(_, v)| v != fill) {
+        Some((i, v)) => hmix(i as u64, v),
+        None => n.bits(),
+    }
+}
+/// Only refine the interning key. Region retention uses the original
+/// sample so that a dropped memo can still be recognized on replay.
+fn lit_map_key(n: &BigUint, sample: u64) -> u64 {
+    let mut d = n.iter_u64_digits();
+    let len = d.len();
+    // At least 4 KiB, with constant-time digit indexing on this backend.
+    let wide = cfg!(target_pointer_width = "64") && len >= 512;
+    let key = match d.next() {
+        Some(fill @ (0 | u64::MAX)) if wide => {
+            hmix(sample, lit_run_key(n, fill))
+        }
+        Some(0) => hmix(sample, n.trailing_zeros().unwrap()),
+        _ if wide => {
+            let word = |i| n.iter_u64_digits().nth(i).unwrap();
+            hmix(hmix(hmix(sample, word(len - 2)), word(len / 4)), word(3 * len / 4))
+        }
+        _ => sample,
+    };
+    key & !LIT_KEY_FULL
+}
 /// `big_map`'s keys by a hash of all the digits carry this bit
-/// (`lit_key_full`); a key of `lit_key` holding NONE: numbers with that key
+/// (`lit_key_full`); a key of `lit_map_key` holding NONE: numbers with that key
 /// differ, and are found by `lit_key_full` instead
 const LIT_KEY_FULL: u64 = 1 << 63;
 /// The content key of a big Nat literal by its length and all its digits
-/// (for the numbers `lit_key` does not tell apart).
+/// (for the numbers `lit_map_key` does not tell apart).
 /// Four independent lanes over the digits (one dependent multiply per
 /// four digits instead of per digit: McertP_Ly's 150 000-bit registers).
 fn lit_key_full(n: &BigUint) -> u64 {
@@ -575,6 +620,100 @@ fn lit_key_full(n: &BigUint) -> u64 {
     }
     hmix(hmix(hmix(h[0], h[1]), h[2]), h[3]) | LIT_KEY_FULL
 }
+
+#[cfg(test)]
+mod literal_key_tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_offsets_without_changing_the_region_sample() {
+        let high = BigUint::one() << 16384usize;
+        let sample = lit_key(&high);
+        let mut keys = FxHashSet::default();
+        for i in 1..96 {
+            let n = &high | (BigUint::one() << (i * 74usize));
+            assert_eq!(lit_key(&n), sample);
+            let key = lit_map_key(&n, sample);
+            assert_eq!(key & LIT_KEY_FULL, 0);
+            assert!(keys.insert(key), "column {i}");
+        }
+    }
+
+    #[test]
+    fn run_samples_match_a_word_at_a_time() {
+        for fill in [0, u64::MAX] {
+            // Exercise every position in a complete block and its tail.
+            for i in 0..=49 {
+                let mut digits = vec![fill; i];
+                digits.push(0xabcd);
+                for pad in [1, 16] {
+                    let mut padded = digits.clone();
+                    padded.resize(digits.len() + pad, 1);
+                    let n = BigUint::from_u64_digits(&padded);
+                    assert_eq!(lit_run_key(&n, fill), hmix(i as u64, 0xabcd));
+                }
+            }
+        }
+        for len in [7, 8, 9, 15, 16, 17, 31, 32, 33, 512] {
+            let n = BigUint::from_u64_digits(&vec![u64::MAX; len]);
+            assert_eq!(lit_run_key(&n, u64::MAX), n.bits());
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn wide_keys_separate_columns_predecessors_and_partial_sums() {
+        let top = BigUint::one() << (511 * 64usize);
+        let key = |n: &BigUint| lit_map_key(n, lit_key(n));
+        for low in [0, u64::MAX] {
+            let mut digits = vec![low; 512];
+            digits[511] = 1;
+            let mut keys = FxHashSet::default();
+            for i in [1, 7, 8, 9, 127, 128, 129, 509, 510] {
+                for v in [2, 6] {
+                    digits[i] = v;
+                    let n = BigUint::from_u64_digits(&digits);
+                    digits[i] = low;
+                    assert_eq!(lit_key(&n), lit_key(&BigUint::from_u64_digits(&digits)));
+                    assert_eq!(key(&n) & LIT_KEY_FULL, 0);
+                    assert!(keys.insert(key(&n)), "fill {low} digit {i} value {v}");
+                }
+            }
+        }
+        let a = top + 3u32;
+        for i in [128, 384, 510] {
+            let b = &a | (BigUint::one() << (i * 64usize));
+            assert_eq!(lit_key(&a), lit_key(&b));
+            assert_ne!(key(&a), key(&b));
+        }
+        let b = &a | (BigUint::one() << 700usize);
+        assert_eq!(key(&a), key(&b));
+        assert_ne!(lit_key_full(&a), lit_key_full(&b));
+    }
+
+    // Keep the inputs in scripts/adversarial.py's nat_collision_vector
+    // in sync with the fallback hash when its mixing function changes.
+    #[test]
+    fn collision_vectors_reach_full_key_equality() {
+        let a = (BigUint::one() << (511 * 64usize)) + (BigUint::one() << 64usize);
+        let cancel = 0xd02a_f085_b5c9_2f48u64;
+        let b = &a + (BigUint::one() << 128usize) + (BigUint::from(cancel) << 384usize);
+        assert_ne!(a, b);
+        assert_eq!(lit_map_key(&a, lit_key(&a)), lit_map_key(&b, lit_key(&b)));
+        assert_eq!(lit_key_full(&a), lit_key_full(&b));
+    }
+
+    #[test]
+    fn equal_offsets_can_still_need_the_full_key() {
+        let a = (BigUint::one() << 2048usize) | (BigUint::one() << 64usize);
+        let b = &a | (BigUint::one() << 300usize);
+        assert_eq!(lit_map_key(&a, lit_key(&a)), lit_map_key(&b, lit_key(&b)));
+        assert_ne!(lit_key_full(&a), lit_key_full(&b));
+        let odd = a + 1u32;
+        assert_eq!(lit_map_key(&odd, lit_key(&odd)), lit_key(&odd));
+    }
+}
+
 /// Milestone 47: Lean's bound on the Nat numerals the kernel takes in or
 /// computes (`LEAN_NAT_MAX_SIZE`, default 128 MiB, kernel v4.34 on): past
 /// it the declaration is refused (a kernel exception), the operation is
@@ -3909,7 +4048,8 @@ impl Worker {
             // both go by a hash of all their digits (`lit_key_full`): only
             // numbers that collide pay for it (hashing every new literal
             // took McertP_Ly +13%)
-            let sk = lit_key(&n);
+            let sample = lit_key(&n);
+            let sk = lit_map_key(&n, sample);
             bk = sk;
             match self.big_map.get(&sk) {
                 Some(&v) if v == NONE => {
@@ -3945,11 +4085,11 @@ impl Worker {
             }
             // milestone 43: a literal whose memo a rollback dropped is made
             // again: the work that made it was done again
-            if !self.lit_dropped.is_empty() && self.lit_dropped.contains(&sk) {
+            if !self.lit_dropped.is_empty() && self.lit_dropped.contains(&sample) {
                 if self.lit_redo.len() >= region::LIT_KEYS_CAP {
                     self.lit_redo.clear();
                 }
-                self.lit_redo.insert(sk);
+                self.lit_redo.insert(sample);
             }
             self.wlit_bytes += (n.bits() / 8) as usize;
         }
