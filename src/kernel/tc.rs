@@ -554,19 +554,23 @@ fn lit_key(n: &BigUint) -> u64 {
 }
 /// Find the first digit past a run of zeros or all ones. In packed
 /// columns and their predecessors a run can span many thousands of
-/// digits. Test eight words at a time, then locate the exact word.
+/// digits. Test sixteen words at a time, then locate the exact word.
 fn lit_run_key(n: &BigUint, fill: u64) -> u64 {
-    let mut d = n.iter_u64_digits();
+    // lit_map_key only scans runs on the 64-bit backend, where nth is
+    // constant time. Index complete blocks so the compiler can check
+    // their bounds once and compare several words per instruction.
+    const WORDS: usize = 16;
     let mut start = 0;
-    while d.len() >= 8 {
+    for block in 0..n.iter_u64_digits().len() / WORDS {
         let mut diff = 0;
-        for _ in 0..8 {
-            diff |= d.next().unwrap() ^ fill;
+        for i in 0..WORDS {
+            let word = n.iter_u64_digits().nth(block * WORDS + i).unwrap();
+            diff |= word ^ fill;
         }
         if diff != 0 {
             break;
         }
-        start += 8;
+        start += WORDS;
     }
     match n.iter_u64_digits().enumerate().skip(start).find(|&(_, v)| v != fill) {
         Some((i, v)) => hmix(i as u64, v),
@@ -638,14 +642,19 @@ mod literal_key_tests {
     #[test]
     fn run_samples_match_a_word_at_a_time() {
         for fill in [0, u64::MAX] {
-            for i in 1..=26 {
+            // Exercise every position in a complete block and its tail.
+            for i in 0..=49 {
                 let mut digits = vec![fill; i];
-                digits.extend([0xabcd, 1]);
-                let n = BigUint::from_u64_digits(&digits);
-                assert_eq!(lit_run_key(&n, fill), hmix(i as u64, 0xabcd));
+                digits.push(0xabcd);
+                for pad in [1, 16] {
+                    let mut padded = digits.clone();
+                    padded.resize(digits.len() + pad, 1);
+                    let n = BigUint::from_u64_digits(&padded);
+                    assert_eq!(lit_run_key(&n, fill), hmix(i as u64, 0xabcd));
+                }
             }
         }
-        for len in [7, 8, 9, 512] {
+        for len in [7, 8, 9, 15, 16, 17, 31, 32, 33, 512] {
             let n = BigUint::from_u64_digits(&vec![u64::MAX; len]);
             assert_eq!(lit_run_key(&n, u64::MAX), n.bits());
         }
