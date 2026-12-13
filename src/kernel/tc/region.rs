@@ -965,7 +965,6 @@ impl Worker {
         // milestone 40: the ground machine's kept heap may name older ids
         let c = &mut self.ground_cut;
         *c = (c.0.min(r.vm), c.1.min(r.em), c.2.min(r.wm));
-        let log: Vec<Undo> = self.undo.drain(r.ul..).collect();
         // SK_REGION_DELALL=1 (knobs, region gate): deletion by key at
         // every rollback, so the gate exercises it
         let sp_ok = self.sp.grows == r.spg && !self.reg_delall;
@@ -977,7 +976,11 @@ impl Worker {
         // The map belongs to this rollback only. Its keys are old value
         // ids in the recipe, never ids issued during reconstruction.
         let mut literal_keys = FxHashMap::default();
-        for u in log.into_iter().rev() {
+        // Unwind the log in place. Nothing is logged again until we
+        // reach the mark and give surviving entries to the parent.
+        assert!(r.ul <= self.undo.len());
+        while self.undo.len() > r.ul {
+            let u = self.undo.pop().unwrap();
             let kill = match &u {
                 Undo::Memo(v, m) => {
                     if *v < r.vm {
@@ -1058,7 +1061,9 @@ impl Worker {
                 Undo::NmInfer(k) => self.nm.infer.get(k).is_some_and(|x| self.dv(r, x.0)),
             };
             if !kill {
-                keep.push(u);
+                if r.prev != 0 {
+                    keep.push(u);
+                }
                 continue;
             }
             match u {
@@ -1669,7 +1674,9 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 2).unwrap();
+        // Each test takes two slabs for the life of the process.
+        // Leave room for the name-memo rollback test as well.
+        region().layout(env.main.len(), 3).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
@@ -1678,6 +1685,47 @@ fn rollback_worker() -> Worker {
     w.reset(0);
     w.reg_poison = false;
     w
+}
+
+#[test]
+fn rollback_unwinds_only_the_current_log_suffix() {
+    let mut w = rollback_worker();
+    let a = w.mk_nat(1u32.into()).unwrap();
+    let b = w.mk_nat(2u32.into()).unwrap();
+    let before = w.memo_at(b).infer;
+    let outer = w.reg_open_marks();
+    let c = w.mk_nat(3u32.into()).unwrap();
+    w.memo_w(b).infer = c;
+    w.memo_w(a).infer = c;
+    let inner = w.reg_open_marks();
+    let d = w.mk_nat(4u32.into()).unwrap();
+
+    // The inner log has entries for all three lifetimes. Multiple
+    // writes to the memo must unwind to its most recent live value.
+    w.eq_put(pair_key(a, b), false);
+    w.eq_put(pair_key(a, c), false);
+    w.eq_put(pair_key(a, d), false);
+    w.memo_w(a).infer = b;
+    w.memo_w(a).infer = d;
+    w.reg_cut(&inner, vec![], a).unwrap();
+    assert_eq!(w.memo_at(a).infer, b);
+    assert_eq!(w.eq_get(pair_key(a, d)), None);
+    assert_eq!(w.eq_get(pair_key(a, c)), Some(false));
+    assert_eq!(w.eq_get(pair_key(a, b)), Some(false));
+    assert_eq!(w.mk_nat(5u32.into()).unwrap(), d);
+
+    // Restoring b needs the part of the log before the inner mark.
+    w.reg_cut(&outer, vec![], a).unwrap();
+    assert_eq!(w.memo_at(b).infer, before);
+    assert_eq!(w.memo_at(a).infer, b);
+    assert_eq!(w.eq_get(pair_key(a, c)), None);
+    assert_eq!(w.eq_get(pair_key(a, b)), Some(false));
+    assert!(w.undo.is_empty());
+    assert_eq!(w.mk_nat(6u32.into()).unwrap(), c);
+
+    let empty = w.reg_open_marks();
+    w.reg_cut(&empty, vec![], a).unwrap();
+    assert!(w.undo.is_empty());
 }
 
 #[test]
