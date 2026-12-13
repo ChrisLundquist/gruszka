@@ -134,7 +134,7 @@ impl Spines {
             self.tab = vec![FREE; len];
             self.bits = len.trailing_zeros();
             self.reset_dirty();
-        } else if n > 0 || !self.dirty.is_empty() {
+        } else if n > 0 || !self.dirty.is_empty() || self.dirty_over {
             self.empty_slots();
         }
     }
@@ -215,6 +215,10 @@ impl Spines {
         self.tab = vec![FREE; len];
         self.bits = len.trailing_zeros();
         self.reset_dirty();
+        // Doubling a half-full table leaves it a quarter full. The
+        // one-eighth dirty list would overflow during the rehash, so
+        // skip building it. The initial allocation is still sparse.
+        self.dirty_over = !old.is_empty();
         let mask = len - 1;
         // milestone 56: by the tags alone (a rehash read each entry's value
         // and spine: two cache misses per entry, 10-12% of the samples on
@@ -226,7 +230,6 @@ impl Spines {
                 j = (j + 1) & mask;
             }
             self.tab[j] = (t, v);
-            self.mark(j);
         }
     }
 
@@ -414,6 +417,33 @@ impl Spines {
             self.mark(j);
             self.n += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{Memo, Rec};
+
+    #[test]
+    fn growth_skips_dirty_slots_then_clears_and_reuses() {
+        let mut sp = Spines::new(4096);
+        let mut vals = Vec::new();
+        for v in 0..513 {
+            let head = Head::Const(v, 0);
+            let slot = sp.find(&vals, head, EMPTY, &[0]).unwrap_err();
+            let spine = sp.make(EMPTY, &[0]);
+            vals.push(Rec { v: Val::Neu { head, spine }, m: Memo::NEW });
+            sp.add(slot, v);
+            if v == 0 {
+                assert_eq!(sp.dirty.len(), 1);
+            }
+        }
+        assert!(sp.dirty_over && sp.dirty.is_empty());
+        assert_eq!(sp.find(&vals, Head::Const(42, 0), EMPTY, &[0]).ok(), Some(42));
+        sp.clear(1 << 20);
+        assert!(!sp.dirty_over && sp.entries().next().is_none());
+        assert!(sp.find(&[], Head::Const(42, 0), EMPTY, &[0]).is_err());
     }
 }
 
