@@ -334,17 +334,18 @@ w.thm(w.name("t"), w.pi(h, lhs, w.app(cQ, w.app(cgp, w.const(p2)))), w.lam(h, lh
 w.save(f"{out}/good_congruence_proof_entries.ndjson")
 print("congruence vectors written")
 
-# Nine arguments to a lambda. The first is outside the inline buffer and
-# the second is at its edge. A reversal while spilling selects n2 instead.
+# One argument beyond neutral_app's 16 inline slots. The lambda head
+# requires the general evaluator, which must still select the second argument.
 for good in (True, False):
     w, prop, ff = base()
     _, cN, c1, c2 = nat_like(w)
     x, h, Q = w.name("x"), w.name("h"), w.name("Q")
     w.axiom(Q, w.pi(x, cN, prop))
-    term = w.bvar(7)
-    for _ in range(9):
+    arity = 17
+    term = w.bvar(arity - 2)
+    for _ in range(arity):
         term = w.lam(x, cN, term)
-    for i in range(9):
+    for i in range(arity):
         term = w.app(term, c1 if i == 1 else c2)
     lhs = w.app(w.const(Q), term)
     rhs = w.app(w.const(Q), c1 if good else c2)
