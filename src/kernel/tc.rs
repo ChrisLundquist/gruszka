@@ -278,7 +278,7 @@ pub fn decline<T>(s: impl Into<String>) -> R<T> {
 /// Per-declaration tables keep their room for the next declaration, up to
 /// this many bytes each: past it a worker that met one heavy declaration
 /// would hold its memory to the end of the run. Milestone 37: 4 MiB (half
-/// a session, `SESSION_MIB`), was 16 MiB; mathlib w4 (knobs) 16 / 4 / 1 /
+/// a session at 8 MiB, `SESSION_L2`), was 16 MiB; mathlib w4 (knobs) 16 / 4 / 1 /
 /// 0.25 MiB: 419.5 / 419.4 / 421.5 / 434.0 G.
 const KEEP_BYTES: usize = 4 << 20;
 fn keep_bytes() -> usize {
@@ -1440,6 +1440,8 @@ pub struct Worker {
     /// SK_SESSION_DECLS=n (testing): also end it every n declarations
     sess_decls: u32,
     sess_len: u32,
+    /// the session's room in bytes, set with `dmm` (`session_bytes`)
+    sess_cap: usize,
     /// the declaration checked last in this session (u32::MAX: none)
     sess_last: u32,
     /// the session must end before the next declaration
@@ -1915,6 +1917,7 @@ impl Worker {
             p2_vals0: 0,
             sess_decls: std::env::var("SK_SESSION_DECLS").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             sess_len: 0,
+            sess_cap: session_bytes(),
             sess_last: u32::MAX,
             sess_end: true,
             arena_full: false,
@@ -2352,6 +2355,7 @@ impl Worker {
         // each gets more of the shared L2). Every entry keeps its whole key
         // and stamp, so a slot mask changes hits, never an answer.
         self.dmm = DmMasks::for_shift(dm_shift(self.shared.active.load(Ordering::Relaxed)));
+        self.sess_cap = session_bytes();
         self.cgen_bump();
         self.stats.sess_resets += 1;
         #[cfg(feature = "cnt")]
@@ -2424,7 +2428,7 @@ impl Worker {
             || (self.sess_last != u32::MAX && d <= self.sess_last)
             || (self.sess_decls != 0 && self.sess_len >= self.sess_decls)
             || lvl_big
-            || self.sess_bytes() > session_mib() << 20;
+            || self.sess_bytes() > self.sess_cap;
         if end {
             self.new_session(d);
             self.sess_end = false;
@@ -12080,6 +12084,12 @@ fn l2_info() -> (u64, u64, u64) {
         (1 << 20, 1, std::thread::available_parallelism().map_or(1, |n| n.get() as u64))
     })
 }
+/// The L2 one of `active` workers gets: its cluster's L2 over the active
+/// workers in it, spread evenly over the clusters.
+fn l2_share(active: u32) -> u64 {
+    let (l2, per, clusters) = l2_info();
+    l2 / (active.max(1) as u64).div_ceil(clusters).clamp(1, per)
+}
 /// The shift for `active` workers: tables of about an eighth of the L2 one
 /// worker gets (its cluster's L2 over the active workers in it, spread
 /// evenly). SK_DM_SHIFT fixes it (feature `knobs`, measurements).
@@ -12089,8 +12099,7 @@ fn dm_shift(active: u32) -> i32 {
         return s.clamp(DM_MIN, DM_MAX);
     }
     let (l2, per, clusters) = l2_info();
-    let a = (active.max(1) as u64).div_ceil(clusters).clamp(1, per);
-    let target = (l2 / a / 8) as f64;
+    let target = (l2_share(active) / 8) as f64;
     let s = ((target / DM_BASE_BYTES as f64).log2().round() as i32).clamp(DM_MIN, DM_MAX);
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
@@ -12140,19 +12149,29 @@ struct Args {
 }
 
 
-const SESSION_MIB: usize = 8;
+/// A session ends when its tables pass twice the L2 of one core (its
+/// cluster's L2 over the cores sharing it): M2 Max (16 MiB per 4 P cores)
+/// 8 MiB, the size it had; Zen5 (1 MiB per core) 2 MiB: Mathlib w8 wall
+/// -4.5%, cycles -6.5% on r8a (12-15). Not the share of the active
+/// workers: one worker given the whole M2 cluster (32 MiB) lost 3-6% at
+/// w1, and the L3 share of a Zen5 worker (8-32 MiB) is where 8 MiB lost.
+const SESSION_L2: usize = 2;
 #[cfg(feature = "cnt")]
 fn sh_persist() -> bool {
     static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("SK_SHP").is_ok())
 }
-/// SESSION_MIB, or SK_SESSION_MIB (feature `knobs`)
-fn session_mib() -> usize {
-    if !KNOBS {
-        return SESSION_MIB;
+/// The session's room: SESSION_L2 times the L2 of one core, or
+/// SK_SESSION_MIB (feature `knobs`)
+fn session_bytes() -> usize {
+    if KNOBS {
+        static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(m) = *M.get_or_init(|| std::env::var("SK_SESSION_MIB").ok().and_then(|v| v.parse().ok())) {
+            return m << 20;
+        }
     }
-    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *M.get_or_init(|| std::env::var("SK_SESSION_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(SESSION_MIB))
+    let (l2, per, _) = l2_info();
+    SESSION_L2 * (l2 / per.max(1)) as usize
 }
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
 /// many variables, found within this many nodes
