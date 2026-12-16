@@ -1216,6 +1216,8 @@ pub struct Known {
     pub char_of_nat: u32,
     pub bool_true: u32,
     pub bool_false: u32,
+    /// `Bool` (the result type of the built-in `Nat.beq` and `Nat.ble`)
+    pub bool: u32,
     pub eq: u32,
     pub eq_refl: u32,
     pub quot: u32,
@@ -1280,11 +1282,19 @@ pub const BUILTINS: &[&[&str]] = &[
     &["semiOutParam"],
     &["optParam"],
     &["autoParam"],
+    // last, so the indices above stay (kvis: 24 and 25 are Bool's
+    // constructors)
+    &["Bool"],
 ];
 
-/// `nat_op` table: a Nat operation's name on a constant with universe
-/// parameters (no operation; its sig says so).
-const NAT_LEVELLED: u8 = 255;
+/// `nat_op` table, Kompot builds only (the plain checker stores 0): a row
+/// of a built-in's name that is not the built-in. NAT_OWN: its own sig
+/// says so (universe parameters, not a safe definition, another type);
+/// NAT_BLOCKS: its sig would do, Nat's block (NAT_BLOCKS_BOOL: or Bool's,
+/// for beq and ble) is not the built-in's.
+const NAT_OWN: u8 = 254;
+const NAT_BLOCKS: u8 = 255;
+const NAT_BLOCKS_BOOL: u8 = 253;
 pub const NAT_OPS: [&str; 14] =
     ["add", "sub", "mul", "div", "mod", "gcd", "beq", "ble", "land", "lor", "xor", "shiftLeft", "shiftRight", "pow"];
 
@@ -1358,11 +1368,13 @@ impl<'f> Env<'f> {
     pub fn known_row(&self, canon: u32) -> u32 {
         self.row_of_canon.get(canon as usize).copied().unwrap_or(NONE)
     }
-    /// `nat_op` of a row: nonzero only for the built-in Nat operation (no
-    /// universe parameters, the built-in's type, Nat the built-in), which
-    /// the check relies on (its sig and Nat's).
+    /// `nat_op` of a row: nonzero only for the built-in Nat operation (a
+    /// safe definition, no universe parameters, the built-in's type, Nat
+    /// the built-in, and Bool for beq and ble), which the check relies on
+    /// (its sig, Nat's and Bool's).
     /// A row with the name of a Nat operation that is not the built-in
-    /// answers 0 from those sigs, which are read just the same (NAT_LEVELLED).
+    /// answers 0 from the sigs the refusal rests on, which are read just the
+    /// same: its own (NAT_OWN), and the blocks' when its own would do.
     #[inline(always)]
     pub fn nat_op(&self, tr: &Tracer, row: u32) -> u8 {
         let x = self.nat_op[row as usize];
@@ -1370,13 +1382,24 @@ impl<'f> Env<'f> {
         if KOMPOT && x != 0 {
             // a rule by the constant's name
             tr.builtin(row);
+            if x == NAT_OWN {
+                return 0;
+            }
             // Nat declared before the operation (a built-in's type names
             // it), so visible wherever the operation is
             let nat = self.known_row(self.known.nat);
             if nat != NONE && self.consts.decl(nat) < self.consts.decl(row) {
                 tr.builtin(nat);
             }
-            if x == NAT_LEVELLED {
+            // beq and ble (1 + 6, 1 + 7): so is Bool (their type names it),
+            // whose block decides as well
+            if x == 7 || x == 8 || x == NAT_BLOCKS_BOOL {
+                let b = self.known_row(self.known.bool);
+                if b != NONE && self.consts.decl(b) < self.consts.decl(row) {
+                    tr.builtin(b);
+                }
+            }
+            if x == NAT_BLOCKS || x == NAT_BLOCKS_BOOL {
                 return 0;
             }
         }
@@ -1859,6 +1882,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         char_of_nat: find(&["Char", "ofNat"]),
         bool_true: find(&["Bool", "true"]),
         bool_false: find(&["Bool", "false"]),
+        bool: find(&["Bool"]),
         eq: find(&["Eq"]),
         eq_refl: find(&["Eq", "refl"]),
         quot: find(&["Quot"]),
@@ -1870,7 +1894,6 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         string_ok: false,
         string_expand_ok: false,
     };
-    let bool_canon = find(&["Bool"]);
     for (i, op) in NAT_OPS.iter().enumerate() {
         known.nat_ops[i] = find(&["Nat", op]);
     }
@@ -2027,28 +2050,63 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         known.nat_zero_lit = NONE;
         known.nat_succ_lit = NONE;
     }
-    // a Nat operation is the built-in when Nat is, it has no universe
-    // parameters and the built-in's type (`Nat → Nat → Nat`; `Nat → Nat →
-    // Bool` for beq and ble); otherwise it is an ordinary constant
-    let op_shaped = |c: &ConstInfo, j: usize| -> bool {
-        let res = if NAT_OPS[j] == "beq" || NAT_OPS[j] == "ble" { bool_canon } else { nat };
-        c.lparams.is_empty() && is_arrow(c.ty, &is_nat, &|u| is_arrow(u, &is_nat, &|t| is_const(t, res)))
+    // Bool is the built-in's: `Bool : Type`, safe, with constructors
+    // `Bool.false : Bool` then `Bool.true : Bool`, no fields (what `Nat.beq`
+    // and `Nat.ble` give is one of them)
+    let bool_ = known.bool;
+    let is_bool = |t: u32| is_const(t, bool_);
+    let bool_ctor = |c: u32, i: u32| {
+        row(c).is_some_and(|ci| {
+            ci.lparams.is_empty()
+                && is_bool(ci.ty)
+                && matches!(ci.kind, CKind::Ctor { induct, cidx, nparams: 0, nfields: 0, unsafe_: false } if st.name_canon[induct as usize] == bool_ && cidx == i)
+        })
+    };
+    let bool_ok = row(bool_).is_some_and(|ci| matches!(ci.kind, CKind::Induct { unsafe_: false, .. }))
+        && plain_type(bool_).is_some_and(|cs| {
+            cs.len() == 2 && st.name_canon[cs[0] as usize] == known.bool_false && st.name_canon[cs[1] as usize] == known.bool_true
+        })
+        && bool_ctor(known.bool_false, 0)
+        && bool_ctor(known.bool_true, 1);
+    // a Nat operation is the built-in when Nat is, it is a safe definition
+    // (not an axiom, opaque or theorem) with no universe parameters and the
+    // built-in's type (`Nat → Nat → Nat`; `Nat → Nat → Bool` for beq and
+    // ble, Bool the built-in's); otherwise it is an ordinary constant. Its
+    // body is checked as any definition's, but computed natively: that its
+    // arithmetic agrees with the body is trusted (README, Trust surface).
+    // (the operation's own sig: whether the blocks matter at all)
+    let dec = |j: usize| NAT_OPS[j] == "beq" || NAT_OPS[j] == "ble";
+    let op_own = |c: &ConstInfo, j: usize| -> bool {
+        let res = if dec(j) { bool_ } else { nat };
+        c.lparams.is_empty()
+            && matches!(c.kind, CKind::Defn { safety: 0, .. })
+            && is_arrow(c.ty, &is_nat, &|u| is_arrow(u, &is_nat, &|t| is_const(t, res)))
     };
     let mut nat_op = vec![0u8; ld.consts.len()];
     for (i, c) in ld.consts.iter().enumerate() {
         let cn = st.name_canon[c.name as usize];
         let x = if let Some(j) = known.nat_ops.iter().position(|&x| x == cn && x != NONE) {
-            if known.nat_ok && op_shaped(c, j) { 1 + j as u8 } else { NAT_LEVELLED }
+            if !op_own(c, j) {
+                NAT_OWN
+            } else if known.nat_ok && (!dec(j) || bool_ok) {
+                1 + j as u8
+            } else if dec(j) {
+                NAT_BLOCKS_BOOL
+            } else {
+                NAT_BLOCKS
+            }
         } else if cn == known.nat_succ && cn != NONE {
-            if known.nat_ok { 100 } else { NAT_LEVELLED }
+            // refused on its own sig: a constructor's sig is its whole
+            // block, anything else of the name is not Nat's constructor
+            if c.lparams.is_empty() && known.nat_ok { 100 } else { NAT_OWN }
         } else {
             0
         };
-        // a row of a built-in's name that is not the built-in (universe
-        // parameters, another type, Nat not the built-in) answers 0 from
-        // its sig and Nat's, which Kompot reads just the same
-        nat_op[i] = if x != 0 && !c.lparams.is_empty() { NAT_LEVELLED } else { x };
-        if nat_op[i] == NAT_LEVELLED && !KOMPOT {
+        // a row of a built-in's name that is not the built-in answers 0
+        // from the sigs the refusal rests on, which Kompot reads just the
+        // same (`Env::nat_op`)
+        nat_op[i] = x;
+        if x >= NAT_BLOCKS_BOOL && !KOMPOT {
             nat_op[i] = 0;
         }
     }

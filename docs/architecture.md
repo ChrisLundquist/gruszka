@@ -1398,13 +1398,25 @@ full check rejects.
   is caught.
 - Closedness is checked for every type, value, recursor type and rule. A
   loose bound variable met during evaluation is an error, not a crash.
+- A Nat operation of `NAT_OPS` is computed natively only when its constant
+  is a safe definition with no universe parameters and the type `Nat → Nat
+  → Nat` (`Nat → Nat → Bool` for `beq` and `ble`), checked syntactically
+  at load (`op_own`), with `Nat` the built-in inductive (`nat_ok`) and,
+  for `beq` and `ble`, `Bool` the built-in one (`bool_ok`: `Bool : Type`,
+  safe, `Bool.false` then `Bool.true`, no fields). Its body is checked
+  like any definition's; its agreement with the native arithmetic is
+  trusted (README, Nat arithmetic is trusted). Kompot reads the sigs the
+  decision rests on (`Env::nat_op`): the operation's own; Nat's and, for
+  `beq` and `ble`, Bool's only when the operation's own sig would make it
+  the built-in (a constant of another type does not depend on the blocks).
+  Vectors: `{good,bad}_natop_*`.
 - The generation counter of the direct tables (`cgen_bump`), the
   rollback epoch of opaque name leaves (`reg_epoch`) and the ids of
   used-entry keys (`uenv_next`) cannot wrap into a value still in use: a
   generation wrap clears every stamped table, including the session's
   tables put aside during a scratch declaration; at the last epoch every
   region is kept instead of rolled back; past the last used-entry id a key
-  gets none (the plain path runs, as past 63 entries).
+  gets none (the plain path runs).
 - Reduction is total on garbage: lookups are bounds checked; a failed
   foreign block or unknown constant only stops that reduction (or declines);
   deep recursion declines at a stack budget; and panics are caught and

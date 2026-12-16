@@ -8075,7 +8075,7 @@ impl Worker {
     /// Milestone 36: the id of used-entries key `key` (counted, not the
     /// map's length: a rollback removes entries). None once the session
     /// has handed out every id (a wrap would give a removed key's id to
-    /// another key): no id, as past 63 entries.
+    /// another key): no id, and the plain path runs.
     fn uenv_id(&mut self, key: smallvec::SmallVec<[u32; 8]>) -> Option<u32> {
         if let Some(&id) = self.uenv_map.get(&key) {
             return Some(id);
