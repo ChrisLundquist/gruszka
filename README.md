@@ -250,8 +250,27 @@ builds the quotient package and every recursor itself and compares
 them with the file, checks the shape of the declarations used by the
 built-in rules, and bounds-checks every reference it reads. Every kernel
 change passes a gate of adversarial files, and Gruszka is run through a
-differential fuzzer against the reference kernel: it accepts nothing the
+differential fuzzer against the reference kernel: apart from the Nat cases
+below, all on files with their own prelude, it accepts nothing the
 reference kernel rejects.
+
+**Nat arithmetic is trusted.** The 14 Nat operations (`Nat.add`, `sub`,
+`mul`, `div`, `mod`, `gcd`, `beq`, `ble`, `land`, `lor`, `xor`,
+`shiftLeft`, `shiftRight`, `pow`) are computed natively on literals,
+recognized by name, when the constant is a safe definition of the right
+type: `Nat → Nat → Nat` (`Nat → Nat → Bool` for `beq` and `ble`) with no
+universe parameters, `Nat` the built-in inductive and, for `beq` and `ble`,
+`Bool` the built-in one (`Bool : Type`, constructors `Bool.false` then
+`Bool.true`). Any other constant of one of these names is an ordinary
+constant. The body of such a definition is type-checked like any other,
+but that its arithmetic agrees with the native computation is trusted, not
+checked. Lean's kernel recognizes the operations by name alone, so on a
+file with its own prelude the two can differ: Gruszka unfolds an operation
+whose type is written with a beta-redex, or `Nat.beq` and `Nat.ble` over
+another `Bool`, where Lean computes; an axiom or opaque of one of these
+names stays stuck in Gruszka and is computed by Lean; and Gruszka computes
+a closed operation natively even when the other side of a comparison has a
+free variable, where Lean unfolds first.
 
 ## A few things inside
 

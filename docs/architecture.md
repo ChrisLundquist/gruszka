@@ -1398,6 +1398,16 @@ full check rejects.
   is caught.
 - Closedness is checked for every type, value, recursor type and rule. A
   loose bound variable met during evaluation is an error, not a crash.
+- A Nat operation of `NAT_OPS` is computed natively only when its constant
+  is a safe definition with no universe parameters and the type `Nat → Nat
+  → Nat` (`Nat → Nat → Bool` for `beq` and `ble`), checked syntactically
+  at load (`op_shaped`), with `Nat` the built-in inductive (`nat_ok`) and,
+  for `beq` and `ble`, `Bool` the built-in one (`bool_ok`: `Bool : Type`,
+  safe, `Bool.false` then `Bool.true`, no fields). Its body is checked
+  like any definition's; its agreement with the native arithmetic is
+  trusted (README, Nat arithmetic is trusted). Kompot reads the sigs the
+  decision rests on: the operation's, Nat's and, for `beq` and `ble`,
+  Bool's (`Env::nat_op`). Vectors: `{good,bad}_natop_*`.
 - Reduction is total on garbage: lookups are bounds checked; a failed
   foreign block or unknown constant only stops that reduction (or declines);
   deep recursion declines at a stack budget; and panics are caught and

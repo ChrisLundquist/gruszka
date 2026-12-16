@@ -1216,6 +1216,8 @@ pub struct Known {
     pub char_of_nat: u32,
     pub bool_true: u32,
     pub bool_false: u32,
+    /// `Bool` (the result type of the built-in `Nat.beq` and `Nat.ble`)
+    pub bool: u32,
     pub eq: u32,
     pub eq_refl: u32,
     pub quot: u32,
@@ -1280,6 +1282,9 @@ pub const BUILTINS: &[&[&str]] = &[
     &["semiOutParam"],
     &["optParam"],
     &["autoParam"],
+    // last, so the indices above stay (kvis: 24 and 25 are Bool's
+    // constructors)
+    &["Bool"],
 ];
 
 /// `nat_op` table: a Nat operation's name on a constant with universe
@@ -1358,9 +1363,10 @@ impl<'f> Env<'f> {
     pub fn known_row(&self, canon: u32) -> u32 {
         self.row_of_canon.get(canon as usize).copied().unwrap_or(NONE)
     }
-    /// `nat_op` of a row: nonzero only for the built-in Nat operation (no
-    /// universe parameters, the built-in's type, Nat the built-in), which
-    /// the check relies on (its sig and Nat's).
+    /// `nat_op` of a row: nonzero only for the built-in Nat operation (a
+    /// safe definition, no universe parameters, the built-in's type, Nat
+    /// the built-in, and Bool for beq and ble), which the check relies on
+    /// (its sig, Nat's and Bool's).
     /// A row with the name of a Nat operation that is not the built-in
     /// answers 0 from those sigs, which are read just the same (NAT_LEVELLED).
     #[inline(always)]
@@ -1375,6 +1381,15 @@ impl<'f> Env<'f> {
             let nat = self.known_row(self.known.nat);
             if nat != NONE && self.consts.decl(nat) < self.consts.decl(row) {
                 tr.builtin(nat);
+            }
+            // beq and ble: so is Bool (their type names it), whose block
+            // decides as well
+            let cn = self.canon(self.consts.name(row));
+            if cn != NONE && (cn == self.known.nat_ops[6] || cn == self.known.nat_ops[7]) {
+                let b = self.known_row(self.known.bool);
+                if b != NONE && self.consts.decl(b) < self.consts.decl(row) {
+                    tr.builtin(b);
+                }
             }
             if x == NAT_LEVELLED {
                 return 0;
@@ -1859,6 +1874,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         char_of_nat: find(&["Char", "ofNat"]),
         bool_true: find(&["Bool", "true"]),
         bool_false: find(&["Bool", "false"]),
+        bool: find(&["Bool"]),
         eq: find(&["Eq"]),
         eq_refl: find(&["Eq", "refl"]),
         quot: find(&["Quot"]),
@@ -1870,7 +1886,6 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         string_ok: false,
         string_expand_ok: false,
     };
-    let bool_canon = find(&["Bool"]);
     for (i, op) in NAT_OPS.iter().enumerate() {
         known.nat_ops[i] = find(&["Nat", op]);
     }
@@ -2027,12 +2042,37 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         known.nat_zero_lit = NONE;
         known.nat_succ_lit = NONE;
     }
-    // a Nat operation is the built-in when Nat is, it has no universe
-    // parameters and the built-in's type (`Nat → Nat → Nat`; `Nat → Nat →
-    // Bool` for beq and ble); otherwise it is an ordinary constant
+    // Bool is the built-in's: `Bool : Type`, safe, with constructors
+    // `Bool.false : Bool` then `Bool.true : Bool`, no fields (what `Nat.beq`
+    // and `Nat.ble` give is one of them)
+    let bool_ = known.bool;
+    let is_bool = |t: u32| is_const(t, bool_);
+    let bool_ctor = |c: u32, i: u32| {
+        row(c).is_some_and(|ci| {
+            ci.lparams.is_empty()
+                && is_bool(ci.ty)
+                && matches!(ci.kind, CKind::Ctor { induct, cidx, nparams: 0, nfields: 0, unsafe_: false } if st.name_canon[induct as usize] == bool_ && cidx == i)
+        })
+    };
+    let bool_ok = row(bool_).is_some_and(|ci| matches!(ci.kind, CKind::Induct { unsafe_: false, .. }))
+        && plain_type(bool_).is_some_and(|cs| {
+            cs.len() == 2 && st.name_canon[cs[0] as usize] == known.bool_false && st.name_canon[cs[1] as usize] == known.bool_true
+        })
+        && bool_ctor(known.bool_false, 0)
+        && bool_ctor(known.bool_true, 1);
+    // a Nat operation is the built-in when Nat is, it is a safe definition
+    // (not an axiom, opaque or theorem) with no universe parameters and the
+    // built-in's type (`Nat → Nat → Nat`; `Nat → Nat → Bool` for beq and
+    // ble, Bool the built-in's); otherwise it is an ordinary constant. Its
+    // body is checked as any definition's, but computed natively: that its
+    // arithmetic agrees with the body is trusted (README, Trust surface).
     let op_shaped = |c: &ConstInfo, j: usize| -> bool {
-        let res = if NAT_OPS[j] == "beq" || NAT_OPS[j] == "ble" { bool_canon } else { nat };
-        c.lparams.is_empty() && is_arrow(c.ty, &is_nat, &|u| is_arrow(u, &is_nat, &|t| is_const(t, res)))
+        let dec = NAT_OPS[j] == "beq" || NAT_OPS[j] == "ble";
+        let res = if dec { bool_ } else { nat };
+        c.lparams.is_empty()
+            && matches!(c.kind, CKind::Defn { safety: 0, .. })
+            && (!dec || bool_ok)
+            && is_arrow(c.ty, &is_nat, &|u| is_arrow(u, &is_nat, &|t| is_const(t, res)))
     };
     let mut nat_op = vec![0u8; ld.consts.len()];
     for (i, c) in ld.consts.iter().enumerate() {
