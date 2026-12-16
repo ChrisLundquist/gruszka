@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.3.6
+
+The session room follows the L2 cache one core gets: twice the cluster's L2
+divided by the cores that share it. On Apple M2 that is 8 MiB, as before. On
+AMD Zen 5 (1 MiB L2 per core) it is 2 MiB. On x86 with 8 workers the extra
+cycles over 1 worker were loads waiting on misses that cost more, not more
+misses; a smaller session makes each miss cheaper.
+
+| Corpus | Workers | Where | Wall | Cycles | Peak memory |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| Mathlib | 8 | AWS r8a.4xlarge (Zen 5), 5 ABBA pairs | -4.5% | -6.5% | about the same |
+| ERH | 8 | AWS r8a.4xlarge (Zen 5), 3 ABBA pairs | -2.7% | -3.3% | about the same |
+| RH | 8 | AWS r8a.4xlarge (Zen 5), 2 ABBA pairs | -1.6% | -2.0% | about the same |
+| Mathlib | 1 | AWS r8a.4xlarge (Zen 5), 3 ABBA pairs | -2.4% | -2.4% | about the same |
+| Mathlib | 8 | Apple M2 Max | same | same | same |
+
+The whole CFSG export (5437cdc, 39.7 M declarations) is accepted in 1:12:20
+with 64 workers on AWS r7a.16xlarge (0.2.8: 1:14:05). Verdicts unchanged on
+every gate (tests/adv 416 vectors, small tests, --only).
+
+## 0.3.5
+
+Less building in the type checker. A checked application prefix is
+remembered, and a later application with that prefix resumes from its Pi.
+The freshly inferred argument type is tried as the neutral value of the
+domain before any argument array is built (on Mathlib 76.6 M of 125 M
+canonicalizations ended at an existing id). Applications with a visible
+constant or an already neutral variable at the head are built as neutral
+spines directly. Pairs of variable arguments are compared in place while
+walking the spine.
+
+| Corpus | Workers | Where | Wall | Cycles | Peak memory |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| Mathlib | 4 | Apple M2 Pro, 4 ABBA pairs | -3.3% | -3.5% | about the same |
+| CSLib | 4 | Apple M2 Pro, 4 ABBA pairs | -3.1% | -3.5% | about the same |
+| Init | 4 | Apple M2 Pro, 6 ABBA pairs | -3.9% | -4.7% | -1.4% |
+| Std | 4 | Apple M2 Pro, 6 ABBA pairs | -4.2% | -4.5% | about the same |
+| RH-walls3 | 4 | Apple M2 Pro, 4 ABBA pairs | -2.4% | -1.7% | about the same |
+| RH-heq | 4 | Apple M2 Pro, quiet machine, 5 + 5 runs | same (one 23 s declaration) | -0.7% | about the same |
+
+Mathlib instructions -5.0%. Verdicts unchanged on every gate (tests/adv
+416 vectors with 1 and 4 workers, unit and integration tests).
+
 ## 0.3.4
 
 Inference results are reused under another environment whose used entries

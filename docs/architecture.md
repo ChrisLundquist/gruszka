@@ -149,7 +149,8 @@ by ids remain facts about that value when a later declaration of the
 session meets it again. A session ends, and all of this is emptied at once,
 in these cases:
 
-- its tables pass `SESSION_MIB`, 8 MiB;
+- its tables pass twice the L2 of one core (`SESSION_L2`):
+  8 MiB on an M2 Max (16 MiB per 4 P cores), 2 MiB on Zen5 (1 MiB L2 per core);
 - the next declaration is not strictly later in file order than the last
   one checked in the session (`d <= sess_last`), for example when namespace
   order goes back or a worker takes part of another worker's range;
