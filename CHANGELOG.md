@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.6
+
+The session room follows the L2 cache one core gets: twice the cluster's L2
+divided by the cores that share it. On Apple M2 that is 8 MiB, as before. On
+AMD Zen 5 (1 MiB L2 per core) it is 2 MiB. On x86 with 8 workers the extra
+cycles over 1 worker were loads waiting on misses that cost more, not more
+misses; a smaller session makes each miss cheaper.
+
+| Corpus | Workers | Where | Wall | Cycles | Peak memory |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| Mathlib | 8 | AWS r8a.4xlarge (Zen 5), 5 ABBA pairs | -4.5% | -6.5% | about the same |
+| ERH | 8 | AWS r8a.4xlarge (Zen 5), 3 ABBA pairs | -2.7% | -3.3% | about the same |
+| RH | 8 | AWS r8a.4xlarge (Zen 5), 2 ABBA pairs | -1.6% | -2.0% | about the same |
+| Mathlib | 1 | AWS r8a.4xlarge (Zen 5), 3 ABBA pairs | -2.4% | -2.4% | about the same |
+| Mathlib | 8 | Apple M2 Max | same | same | same |
+
+The whole CFSG export (5437cdc, 39.7 M declarations) is accepted in 1:12:20
+with 64 workers on AWS r7a.16xlarge (0.2.8: 1:14:05). Verdicts unchanged on
+every gate (tests/adv 416 vectors, small tests, --only).
+
 ## 0.3.5
 
 Less building in the type checker. A checked application prefix is
