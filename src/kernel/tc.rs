@@ -278,7 +278,7 @@ pub fn decline<T>(s: impl Into<String>) -> R<T> {
 /// Per-declaration tables keep their room for the next declaration, up to
 /// this many bytes each: past it a worker that met one heavy declaration
 /// would hold its memory to the end of the run. Milestone 37: 4 MiB (half
-/// a session, `SESSION_MIB`), was 16 MiB; mathlib w4 (knobs) 16 / 4 / 1 /
+/// a session at 8 MiB, `SESSION_L2`), was 16 MiB; mathlib w4 (knobs) 16 / 4 / 1 /
 /// 0.25 MiB: 419.5 / 419.4 / 421.5 / 434.0 G.
 const KEEP_BYTES: usize = 4 << 20;
 fn keep_bytes() -> usize {
@@ -607,9 +607,10 @@ fn nat_sized(n: BigUint) -> Result<BigUint, &'static str> {
 /// once per short digit, zeros included, so the rows are never slower and
 /// skip the zeros (CFSG's bit-sliced tables: 609 kbit numbers with ~200
 /// nonzero digits times 16-digit ones, 10x); past 32 digits it is
-/// Karatsuba's, which the rows beat only on a long factor at most a
-/// quarter of whose digits are nonzero. Two digits: the library's own path
-/// is faster (M2, 9500-digit long factor: rows 0.5x at full density).
+/// Karatsuba's, so use rows only if there are at most a quarter as many
+/// rows as digits in the long factor. A run of all-ones digits costs at
+/// most two rows. Two digits: the library's own path is faster (M2,
+/// 9500-digit long factor: rows 0.5x at full density).
 fn nat_mul(x: &BigUint, y: &BigUint) -> BigUint {
     let r = nat_mul_any(x, y);
     if KNOBS && nat_check() {
@@ -623,41 +624,74 @@ fn nat_mul_any(x: &BigUint, y: &BigUint) -> BigUint {
     if sn < 3 || ln < 64 {
         return x * y;
     }
-    if sn > 32 && l.iter_u64_digits().filter(|&d| d != 0).count() * 4 > ln {
-        return x * y;
+    if sn > 32 {
+        let (mut rows, mut ones) = (0, 0usize);
+        for d in l.iter_u64_digits() {
+            ones = if d == u64::MAX { ones + 1 } else { 0 };
+            if d != 0 && ones <= 2 {
+                rows += 1;
+                if rows > ln / 4 {
+                    return x * y;
+                }
+            }
+        }
     }
     nat_mul_sparse(l, s, ln, sn)
 }
-/// `l * s` by the nonzero digits of `l`, each times all of `s`.
+/// Add one row of the product, `b * s`, at the start of `out`.
+#[inline]
+fn nat_add_row(out: &mut [u64], s: &[u64], b: u64) {
+    let mut carry = 0u128;
+    for (dst, &a) in out.iter_mut().zip(s) {
+        let t = a as u128 * b as u128 + *dst as u128 + carry;
+        *dst = t as u64;
+        carry = t >> 64;
+    }
+    let mut k = s.len();
+    while carry != 0 {
+        let t = out[k] as u128 + carry;
+        out[k] = t as u64;
+        carry = t >> 64;
+        k += 1;
+    }
+}
+/// `l * s` by the nonzero digits and all-ones runs of `l`.
 // pisemnie, w słupku. pani od matmy byłaby dumna.
 fn nat_mul_sparse(l: &BigUint, s: &BigUint, ln: usize, sn: usize) -> BigUint {
     let sd: smallvec::SmallVec<[u64; 16]> = s.iter_u64_digits().collect();
     debug_assert_eq!(sd.len(), sn);
     let mut out = vec![0u64; ln + sn + 1];
-    for (j, b) in l.iter_u64_digits().enumerate() {
+    let mut digits = l.iter_u64_digits().enumerate().peekable();
+    while let Some((j, b)) = digits.next() {
         if b == 0 {
             continue;
         }
-        let mut carry = 0u128;
-        for (i, &a) in sd.iter().enumerate() {
-            let t = a as u128 * b as u128 + out[i + j] as u128 + carry;
-            out[i + j] = t as u64;
-            carry = t >> 64;
+        // Subtracting an offset from a packed column can leave long runs
+        // of all ones between entries. In base B = 2^64, a run [j, end)
+        // contributes s * B^end - s * B^j. Add the high row first, so
+        // even overlapping rows cannot borrow past the accumulator.
+        if b == u64::MAX {
+            let mut end = j + 1;
+            while digits.next_if(|&(_, d)| d == u64::MAX).is_some() {
+                end += 1;
+            }
+            if end - j > 1 {
+                nat_add_row(&mut out[end..], &sd, 1);
+                let mut borrow = false;
+                for (dst, &a) in out[j..].iter_mut().zip(&sd) {
+                    (*dst, borrow) = dst.borrowing_sub(a, borrow);
+                }
+                let mut k = j + sn;
+                while borrow {
+                    (out[k], borrow) = out[k].overflowing_sub(1);
+                    k += 1;
+                }
+                continue;
+            }
         }
-        let mut k = j + sn;
-        while carry != 0 {
-            let t = out[k] as u128 + carry;
-            out[k] = t as u64;
-            carry = t >> 64;
-            k += 1;
-        }
+        nat_add_row(&mut out[j..], &sd, b);
     }
-    let mut d = Vec::with_capacity(out.len() * 2);
-    for w in out {
-        d.push(w as u32);
-        d.push((w >> 32) as u32);
-    }
-    BigUint::new(d)
+    BigUint::from_u64_digits(&out)
 }
 /// knobs: SK_NAT_IDENT=1 turns `ground::nat_ident` on (off by default:
 /// its checks cost more than the copies they save, run349 +0.8%, c0f
@@ -1418,7 +1452,8 @@ pub struct Worker {
     canon_t: bool,
     proj_t: bool,
     proj_seen: FxHashSet<u64>,
-    /// milestone 17: same_term's pairs, direct-mapped (TDM_MASK + 1 slots)
+    /// Direct-mapped (TDM_MASK + 1 slots). The first word is a term
+    /// id for same_term / same_vt, or a tagged id for a checked prefix.
     tdm: Vec<[u32; 8]>,
     /// on for the declaration (not in inductive groups or the quotient)
     p1_active: bool,
@@ -1439,6 +1474,8 @@ pub struct Worker {
     /// SK_SESSION_DECLS=n (testing): also end it every n declarations
     sess_decls: u32,
     sess_len: u32,
+    /// the session's room in bytes, set with `dmm` (`session_bytes`)
+    sess_cap: usize,
     /// the declaration checked last in this session (u32::MAX: none)
     sess_last: u32,
     /// the session must end before the next declaration
@@ -1914,6 +1951,7 @@ impl Worker {
             p2_vals0: 0,
             sess_decls: std::env::var("SK_SESSION_DECLS").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             sess_len: 0,
+            sess_cap: session_bytes(),
             sess_last: u32::MAX,
             sess_end: true,
             arena_full: false,
@@ -2351,6 +2389,7 @@ impl Worker {
         // each gets more of the shared L2). Every entry keeps its whole key
         // and stamp, so a slot mask changes hits, never an answer.
         self.dmm = DmMasks::for_shift(dm_shift(self.shared.active.load(Ordering::Relaxed)));
+        self.sess_cap = session_bytes();
         self.cgen_bump();
         self.stats.sess_resets += 1;
         #[cfg(feature = "cnt")]
@@ -2423,7 +2462,7 @@ impl Worker {
             || (self.sess_last != u32::MAX && d <= self.sess_last)
             || (self.sess_decls != 0 && self.sess_len >= self.sess_decls)
             || lvl_big
-            || self.sess_bytes() > session_mib() << 20;
+            || self.sess_bytes() > self.sess_cap;
         if end {
             self.new_session(d);
             self.sess_end = false;
@@ -4101,6 +4140,13 @@ impl Worker {
                     t = lb;
                 }
                 APP => {
+                    // A neutral head consumes the entire application without
+                    // beta steps. Build it directly, keeping the arguments
+                    // in the same buffer as canon_app. Otherwise evaluate
+                    // the head and apply as usual.
+                    if let Some(v) = self.neutral_app::<false>(t, env, ls)? {
+                        return Ok(v);
+                    }
                     // the arguments on a shared stack (no allocation per node)
                     let base = self.argstack.len();
                     let mut f = t;
@@ -4355,7 +4401,6 @@ impl Worker {
     /// variable, a head that is not neutral) leaves the lazy thunk.
     fn canon_app(&mut self, t: u32, env: u32, ls: u32, cdm_slot: usize) -> R<Option<V>> {
         let env = if self.trng(t) == 0 { EMPTY } else { env };
-        let key = (t, env, ls);
         #[cfg(feature = "cnt")]
         {
             THUNK_KINDS[1000].fetch_add(1, Ordering::Relaxed);
@@ -4401,6 +4446,19 @@ impl Worker {
                 }
             }
         }
+        let Some(v) = self.neutral_app::<true>(t, env, ls)? else {
+            return Ok(None);
+        };
+        self.cdm[slot] = [t, env, ls, self.cgen, v];
+        Ok(Some(v))
+    }
+
+    /// The spine of a visible constant or an already neutral variable
+    /// needs neither a value for the head alone nor a force. Keep the
+    /// left-to-right argument order. During eval, errors from a thunk
+    /// must propagate rather than turning the application into a thunk.
+    #[inline(always)]
+    fn neutral_app<const CANON: bool>(&mut self, t: u32, env: u32, ls: u32) -> R<Option<V>> {
         // Collect terms from right to left in the same inline space as
         // the former SmallVec. Replace them with values left to right.
         // On overflow collect the remaining prefix before reversing once.
@@ -4447,10 +4505,16 @@ impl Worker {
             _ => return Ok(None),
         };
         let n = xs.len();
-        cn!(976);
-        for _ in 0..n { cn!(977); }
+        if CANON {
+            cn!(976);
+            for _ in 0..n { cn!(977); }
+        }
         for arg in xs.iter_mut() {
             let term = *arg;
+            if !CANON {
+                *arg = self.thunk(term, env, ls)?;
+                continue;
+            }
             let na = self.node(term);
             let av = match na.kind {
                 BVAR => self.env_get(env, na.a).ok(),
@@ -4493,12 +4557,6 @@ impl Worker {
             *arg = av;
         }
         let v = self.neu(head, sp0, xs)?;
-        if true {
-            self.cdm[slot] = [t, env, ls, self.cgen, v];
-        } else {
-            self.canon_memo.insert(key, v);
-            self.ulog(Undo::Canon(key));
-        }
         Ok(Some(v))
     }
 
@@ -7621,6 +7679,61 @@ impl Worker {
         })
     }
 
+    /// The freshly inferred argument type is a candidate for the
+    /// neutral value of the domain. Verify its spine against the term,
+    /// without building an argument array or interning the application.
+    /// A mismatch, a projection or a missing component proves nothing.
+    #[inline(never)]
+    fn domain_neutral(&mut self, at: V, mut t: u32, env: u32, ls: u32) -> bool {
+        let Val::Neu { head, spine } = self.val(at) else { return false };
+        let mut len = self.sp.len(spine);
+        while self.tk(t) == APP {
+            if len == 0 {
+                return false;
+            }
+            len -= 1;
+            let v = self.sp.args(spine)[len];
+            if v & PROJ_BIT != 0 {
+                return false;
+            }
+            let arg = self.tb(t);
+            let n = self.node(arg);
+            match n.kind {
+                BVAR if self.env_at(env, n.a) == Some(v) && v != HOLE => {}
+                CONST => {
+                    let Val::Neu { head: Head::Const(r, l), spine: EMPTY } = self.val(v) else { return false };
+                    if self.row_of(n.a) != r || !self.visible(r) || self.const_ll(arg, ls) != l {
+                        return false;
+                    }
+                }
+                APP => {
+                    let e = self.cdm[Self::term_slot(arg, ls, self.dmm.cdm)];
+                    let ae = if n.rng == 0 { EMPTY } else { env };
+                    if e[0] != arg || e[2] != ls || e[3] != self.cgen || e[4] != v
+                        || (e[1] != ae && !self.same_used_entries(arg, e[1], ae))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            t = self.ta(t);
+        }
+        match self.tk(t) {
+            CONST => {
+                let Head::Const(r, l) = head else { return false };
+                len == 0 && self.row_of(self.ta(t)) == r && self.visible(r) && self.const_ll(t, ls) == l
+            }
+            BVAR => {
+                let Some(v) = self.env_at(env, self.ta(t)) else { return false };
+                if v == HOLE { return false; }
+                let Val::Neu { head: h, spine: s } = self.val(v) else { return false };
+                head == h && self.sp.args(s) == &self.sp.args(spine)[..len]
+            }
+            _ => false,
+        }
+    }
+
     fn infer_core(&mut self, t: u32, env: u32, ls: u32, check: bool) -> R<V> {
         let k = self.tk(t);
         match k {
@@ -7640,27 +7753,46 @@ impl Worker {
             CONST => self.infer_const(t, ls, check),
             APP => {
                 let base = self.argstack.len();
-                let mut f = t;
+                self.argstack.push(t);
+                let mut f = self.ta(t);
+                // Only checked, safe terms in the initial visibility
+                // context. A continuation never crosses a declaration.
+                let cache = check && ls == 0 && self.safety == 0 && self.self_vis == 0;
+                let mut cur = None;
                 loop {
                     let n = self.node(f);
                     if n.kind != APP {
                         break;
                     }
-                    self.argstack.push(n.b);
+                    // Search from the longest proper prefix. The stamp is
+                    // checked before reading any stored environment id.
+                    if cache {
+                        let p = self.tdm[f as usize & self.dmm.tdm];
+                        if prefix_key(&p, f, self.cgen, self.cur_decl, self.cur_lp)
+                            && (p[1] == env || n.rng == 0 || self.same_used_entries(f, p[1], env))
+                        {
+                            cur = Some((p[5], p[6], p[7]));
+                            break;
+                        }
+                    }
+                    self.argstack.push(f);
                     f = n.a;
                 }
-                // milestone 23: read from the end, as in eval_loop
                 let n = self.argstack.len() - base;
                 let top = base + n - 1;
-                if is_lam(self.tk(f)) {
-                    self.lam_head = f;
-                }
-                let mut ft = self.infer(f, env, ls, check)?;
-                // the function type walked as a syntactic Pi (term, env, ls)
-                // while it is one, without making a value per argument
-                let mut cur: Option<(u32, u32, u32)> = None;
+                // A hit supplies the first Pi directly. ft becomes live
+                // only when the codomain is no longer a syntactic Pi.
+                let mut ft = if cur.is_some() {
+                    NONE
+                } else {
+                    if is_lam(self.tk(f)) {
+                        self.lam_head = f;
+                    }
+                    self.infer(f, env, ls, check)?
+                };
                 for k in 0..n {
-                    let a = self.argstack[top - k];
+                    let app = self.argstack[top - k];
+                    let a = self.tb(app);
                     let (pt, pe, pls) = match cur {
                         Some(x) => x,
                         None => {
@@ -7687,9 +7819,12 @@ impl Worker {
                     };
                     if check {
                         let at = self.infer(a, env, ls, true)?;
-                        let dom = self.thunk(self.ta(pt), pe, pls)?;
-                        if !self.defeq(at, dom)? {
-                            return reject("application type mismatch");
+                        let d = self.ta(pt);
+                        if !(self.p1_active && self.tk(d) == APP && self.domain_neutral(at, d, pe, pls)) {
+                            let dom = self.thunk(d, pe, pls)?;
+                            if !self.defeq(at, dom)? {
+                                return reject("application type mismatch");
+                            }
                         }
                     }
                     let b = self.tb(pt);
@@ -7700,6 +7835,13 @@ impl Worker {
                     let e2 = self.push_arg(a, env, ls, pe, b)?;
                     if is_pi(self.tk(b)) {
                         cur = Some((b, e2, pls));
+                        if cache && k + 1 < n {
+                            // The head and all arguments through app have
+                            // passed their checks. Resume with this very
+                            // Pi, without allocating a closure for it.
+                            self.tdm[app as usize & self.dmm.tdm] =
+                                [app | PREFIX_BIT, env, self.cgen, self.cur_decl, self.cur_lp, b, e2, pls];
+                        }
                     } else {
                         cur = None;
                         ft = self.eval(b, e2, pls)?;
@@ -9027,8 +9169,25 @@ impl Worker {
                 self.levels_equiv_fast(x, y)
             }
             APP => {
-                self.same_term(na.a, ea, la, nb.a, eb, lb, depth, fuel)
-                    && self.same_term(na.b, ea, la, nb.b, eb, lb, depth, fuel)
+                // Walk the function spine right to left. Pairs of
+                // variable arguments can be compared on the spot, with
+                // no memo key. Bound indices must be identical. For
+                // free variables compare the two values under the cut.
+                let a = self.node(na.b);
+                let b = self.node(nb.b);
+                let ok = if a.kind == BVAR && b.kind == BVAR {
+                    let (i, j) = (a.a, b.a);
+                    if i < depth || j < depth {
+                        i == j
+                    } else if let (Some(x), Some(y)) = (self.env_at(ea, i - depth), self.env_at(eb, j - depth)) {
+                        x != HOLE && y != HOLE && (x == y || self.same_val(x, y, fuel))
+                    } else {
+                        false
+                    }
+                } else {
+                    self.same_term(na.b, ea, la, nb.b, eb, lb, depth, fuel)
+                };
+                ok && self.same_term_walk(na.a, ea, la, nb.a, eb, lb, depth, fuel)
             }
             NAT | STR => self.lit(na.a) == self.lit(nb.a),
             PROJ => {
@@ -11957,6 +12116,12 @@ fn l2_info() -> (u64, u64, u64) {
         (1 << 20, 1, std::thread::available_parallelism().map_or(1, |n| n.get() as u64))
     })
 }
+/// The L2 one of `active` workers gets: its cluster's L2 over the active
+/// workers in it, spread evenly over the clusters.
+fn l2_share(active: u32) -> u64 {
+    let (l2, per, clusters) = l2_info();
+    l2 / (active.max(1) as u64).div_ceil(clusters).clamp(1, per)
+}
 /// The shift for `active` workers: tables of about an eighth of the L2 one
 /// worker gets (its cluster's L2 over the active workers in it, spread
 /// evenly). SK_DM_SHIFT fixes it (feature `knobs`, measurements).
@@ -11966,8 +12131,7 @@ fn dm_shift(active: u32) -> i32 {
         return s.clamp(DM_MIN, DM_MAX);
     }
     let (l2, per, clusters) = l2_info();
-    let a = (active.max(1) as u64).div_ceil(clusters).clamp(1, per);
-    let target = (l2 / a / 8) as f64;
+    let target = (l2_share(active) / 8) as f64;
     let s = ((target / DM_BASE_BYTES as f64).log2().round() as i32).clamp(DM_MIN, DM_MAX);
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
@@ -12017,19 +12181,29 @@ struct Args {
 }
 
 
-const SESSION_MIB: usize = 8;
+/// A session ends when its tables pass twice the L2 of one core (its
+/// cluster's L2 over the cores sharing it): M2 Max (16 MiB per 4 P cores)
+/// 8 MiB, the size it had; Zen5 (1 MiB per core) 2 MiB: Mathlib w8 wall
+/// -4.5%, cycles -6.5% on r8a (12-15). Not the share of the active
+/// workers: one worker given the whole M2 cluster (32 MiB) lost 3-6% at
+/// w1, and the L3 share of a Zen5 worker (8-32 MiB) is where 8 MiB lost.
+const SESSION_L2: usize = 2;
 #[cfg(feature = "cnt")]
 fn sh_persist() -> bool {
     static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("SK_SHP").is_ok())
 }
-/// SESSION_MIB, or SK_SESSION_MIB (feature `knobs`)
-fn session_mib() -> usize {
-    if !KNOBS {
-        return SESSION_MIB;
+/// The session's room: SESSION_L2 times the L2 of one core, or
+/// SK_SESSION_MIB (feature `knobs`)
+fn session_bytes() -> usize {
+    if KNOBS {
+        static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(m) = *M.get_or_init(|| std::env::var("SK_SESSION_MIB").ok().and_then(|v| v.parse().ok())) {
+            return m << 20;
+        }
     }
-    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *M.get_or_init(|| std::env::var("SK_SESSION_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(SESSION_MIB))
+    let (l2, per, _) = l2_info();
+    SESSION_L2 * (l2 / per.max(1)) as usize
 }
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
 /// many variables, found within this many nodes
@@ -12071,6 +12245,18 @@ const WIDE_TICKS: u32 = if cfg!(debug_assertions) { 0 } else { 1 << 20 };
 const WIDE_NODES: u32 = 256;
 /// milestone 29: same_term's table marks a value-term pair by this depth
 const VT_MARK: u32 = 0x7fff_fffe;
+/// In tdm, same_term and same_vt start with a term id. A checked
+/// application prefix uses the high bit, which no term id can have.
+/// The entries may evict each other, never answer each other's probes.
+const PREFIX_BIT: u32 = 1 << 31;
+const _: () = assert!(ID_LIMIT <= PREFIX_BIT as u64);
+
+/// Check the tag and lifetime before comparing environments (slot 1).
+#[inline(always)]
+fn prefix_key(p: &[u32; 8], app: u32, generation: u32, decl: u32, lp: u32) -> bool {
+    p[0] == (app | PREFIX_BIT) && p[2] == generation && p[3] == decl && p[4] == lp
+}
+
 /// milestone 22: the mask of direct-mapped table k (0 pdm, 1 udm, 2 tdm)
 fn dm_bits(k: usize) -> usize {
     [PDM_MASK, UDM_MASK, TDM_MASK][k]
@@ -12118,6 +12304,20 @@ mod projected_env_tests {
     use super::*;
 
     #[test]
+    fn prefix_key_needs_tag_and_current_context() {
+        for t in [0, 1, ID_LIMIT as u32 - 1] {
+            let mut slot = [t, EMPTY, 3, 5, 7, 11, 13, 17];
+            assert!(!prefix_key(&slot, t, 3, 5, 7));
+            slot[0] |= PREFIX_BIT;
+            assert!(prefix_key(&slot, t, 3, 5, 7));
+            assert!(!prefix_key(&slot, t ^ 1, 3, 5, 7));
+            assert!(!prefix_key(&slot, t, 4, 5, 7));
+            assert!(!prefix_key(&slot, t, 3, 6, 7));
+            assert!(!prefix_key(&slot, t, 3, 5, 8));
+        }
+    }
+
+    #[test]
     fn only_used_indices_matter() {
         let a = [3, 5, 7];
         let b = [3, HOLE, 7, 11];
@@ -12135,15 +12335,17 @@ mod projected_env_tests {
 #[cfg(test)]
 mod nat_tests {
     use super::*;
-    #[test]
-    fn nat_bits_and_ident_match() {
-        let mut seed = 0x0bad_cafe_1234_5678u64;
-        let mut rnd = || {
+    fn random_words(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed
-        };
+        }
+    }
+    #[test]
+    fn nat_bits_and_ident_match() {
+        let mut rnd = random_words(0x0bad_cafe_1234_5678);
         for _ in 0..3000 {
             let n = (rnd() % 40) as usize;
             let x = BigUint::new((0..2 * n).map(|_| if rnd() % 3 == 0 { 0 } else { rnd() as u32 }).collect());
@@ -12166,14 +12368,48 @@ mod nat_tests {
         }
     }
     #[test]
-    fn nat_mul_matches() {
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let mut rnd = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
+    fn nat_mod_matches() {
+        let op = NAT_OPS.iter().position(|&name| name == "mod").unwrap();
+        let check = |x: &BigUint, y: &BigUint| {
+            let Ok(ground::NatR::N(r)) = ground::nat_fold(op, x, y) else { panic!("Nat.mod") };
+            let want = if y.is_zero() { x.clone() } else { x % y };
+            assert_eq!(r, want, "x bits {}, y bits {}, shift {:?}", x.bits(), y.bits(), y.trailing_zeros());
         };
+        let bit = |i: usize| BigUint::one() << i;
+        let x = bit(4096) + bit(124) + 7u32;
+        check(&BigUint::zero(), &BigUint::zero());
+        check(&x, &BigUint::zero());
+        for t in [0, 1, 63, 64, 65, 124, 512, 4097] {
+            check(&x, &bit(t));
+            check(&x, &(bit(t) + 1u32));
+        }
+        for (k, t) in [(511, 0), (512, 0), (512, 1), (513, 63), (575, 64), (576, 65), (1022, 73)] {
+            let y = bit(k + t) - bit(t);
+            let multiple = (&y << (3 * k)) + &y;
+            check(&BigUint::zero(), &y);
+            check(&y, &y);
+            check(&multiple, &y);
+            check(&(&multiple - 1u32), &y);
+            check(&(&multiple + 1u32), &y);
+            let sparse = bit(2 * (k + t) - 1) + bit(k + t + 7) + bit(t + 3) + 1u32;
+            check(&sparse, &y);
+            // Carries across chunks, a short last chunk, and a hole in the mask.
+            let dense = bit(7 * k + t + 31) - 1u32;
+            check(&dense, &y);
+            check(&dense, &(&y - bit(t + k / 2)));
+        }
+        let mut rnd = random_words(0x8aa1_c377_cae9_0245);
+        for _ in 0..128 {
+            let t = rnd() as usize % 256;
+            let k = 512 + rnd() as usize % 1024;
+            let x = BigUint::new((0..256).map(|_| rnd() as u32).collect());
+            check(&x, &bit(t));
+            check(&x, &(bit(k + t) - bit(t)));
+        }
+    }
+    #[test]
+    fn nat_mul_matches() {
+        let mut rnd = random_words(0x1234_5678_9abc_def0);
         for _ in 0..2000 {
             let nl = 32 + (rnd() % 64) as usize;
             let ns = 1 + (rnd() % 4) as usize;
@@ -12199,6 +12435,30 @@ mod nat_tests {
             assert_eq!(nat_mul(&y, &x), &x * &y);
             let m = BigUint::new(vec![u32::MAX; 2 * ns]);
             assert_eq!(nat_mul(&x, &m), &x * &m);
+        }
+        // Signed packed columns leave runs of all ones. Exercise runs at
+        // both ends, overlapping product rows and long borrow chains.
+        for ns in [3, 16, 32, 33, 65] {
+            for trial in 0..32 {
+                let mut a = [u64::MAX; 192];
+                let mut b = vec![u64::MAX; ns];
+                if trial != 0 {
+                    a.fill(0);
+                    a[0..ns - 1].fill(u64::MAX);
+                    a[ns - 1] = u64::MAX - 1;
+                    a[ns..ns + 1 + rnd() as usize % ns].fill(u64::MAX);
+                    a[191 - rnd() as usize % 60..].fill(u64::MAX);
+                    for d in &mut b {
+                        *d = match rnd() % 3 { 0 => 0, 1 => u64::MAX, _ => rnd() };
+                    }
+                    b[ns - 1] |= 1;
+                }
+                let x = BigUint::from_u64_digits(&a);
+                let y = BigUint::from_u64_digits(&b);
+                let want = &x * &y;
+                assert_eq!(nat_mul(&x, &y), want, "digits {ns}, trial {trial}");
+                assert_eq!(nat_mul(&y, &x), want, "digits {ns}, trial {trial}");
+            }
         }
     }
 }
