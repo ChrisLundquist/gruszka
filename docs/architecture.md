@@ -1406,8 +1406,10 @@ full check rejects.
   safe, `Bool.false` then `Bool.true`, no fields). Its body is checked
   like any definition's; its agreement with the native arithmetic is
   trusted (README, Nat arithmetic is trusted). Kompot reads the sigs the
-  decision rests on: the operation's, Nat's and, for `beq` and `ble`,
-  Bool's (`Env::nat_op`). Vectors: `{good,bad}_natop_*`.
+  decision rests on (`Env::nat_op`): the operation's own; Nat's and, for
+  `beq` and `ble`, Bool's only when the operation's own sig would make it
+  the built-in (a constant of another type does not depend on the blocks).
+  Vectors: `{good,bad}_natop_*`.
 - Reduction is total on garbage: lookups are bounds checked; a failed
   foreign block or unknown constant only stops that reduction (or declines);
   deep recursion declines at a stack budget; and panics are caught and
