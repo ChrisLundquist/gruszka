@@ -2598,6 +2598,11 @@ impl Worker {
             self.pdm.iter_mut().for_each(|s| *s = [0; 5]);
             self.udm.iter_mut().for_each(|s| *s = [0; 5]);
             self.lam_dm.iter_mut().for_each(|s| *s = [0; 6]);
+            // the session tables put aside (`stash`, swapped during a
+            // scratch declaration) are stamped with generations too: a
+            // stamp that survived the wrap would read as current again
+            self.stash.stab.iter_mut().for_each(|s| *s = 0);
+            self.stash.ctab.iter_mut().for_each(|s| *s = 0);
             self.gen_top = 1;
             // the stashed session's stamps are gone too: it must end
             self.sess_end = true;
