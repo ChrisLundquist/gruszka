@@ -475,7 +475,10 @@ impl Worker {
         // a few values may hold big literals (bit-sliced matrices, CFSG's
         // gf3): their bytes count too
         let lit_made = self.wlit_bytes.saturating_sub(r.lb);
-        if (made < self.reg_min && lit_made < REGION_MIN_LIT_BYTES) || (self.kb_env != NONE && self.kb_env >= r.em) {
+        // the last rollback epoch: one more rollback would wrap it, and
+        // opaque name leaves of values made before could be named again
+        // (`names.rs`), so every region from here on is kept
+        if (made < self.reg_min && lit_made < REGION_MIN_LIT_BYTES) || (self.kb_env != NONE && self.kb_env >= r.em) || self.reg_epoch == u32::MAX {
             return Ok(self.reg_close_keep(r, v, res));
         }
         let limit = (made * self.reg_reach8 / 8).max(64);
@@ -961,7 +964,7 @@ impl Worker {
     /// The rollback itself (see the module comment).
     #[inline(never)]
     fn reg_cut(&mut self, r: &Reg, rcp: Vec<Rcp>, res: V) -> R<V> {
-        self.reg_epoch = self.reg_epoch.wrapping_add(1);
+        self.reg_epoch = self.reg_epoch.checked_add(1).expect("reg_close keeps regions at the last epoch");
         // milestone 40: the ground machine's kept heap may name older ids
         let c = &mut self.ground_cut;
         *c = (c.0.min(r.vm), c.1.min(r.em), c.2.min(r.wm));
@@ -1674,10 +1677,77 @@ fn nested_rollbacks_forget_names_before_environment_ids_are_reused() {
     assert_eq!(w.name_t_f(t, reused, 0, 8), Some(second));
 }
 
+#[test]
+fn generation_wrap_forgets_the_stashed_session_stamps() {
+    let mut w = rollback_worker();
+    w.sess_end = true;
+    w.reset(1);
+    // Sort 0 stamped in the session's sort table
+    w.intern(Val::Sort(ZERO)).unwrap();
+    let generation = w.cgen;
+    // the generations wrap while a scratch declaration has the session's
+    // tables put aside
+    w.gen_top = u32::MAX;
+    w.cgen = u32::MAX;
+    w.enter_scratch();
+    // the session's sort table, put aside, holds no stamp any more
+    assert!(w.stash.stab.iter().all(|&s| s == 0));
+    w.leave_scratch();
+    assert!(w.sess_end);
+    w.reset(2);
+    // the new session is handed the old session's generation again
+    assert_eq!(w.cgen, generation);
+    let one = w.lv.succ(ZERO);
+    let sort1 = w.intern(Val::Sort(one)).unwrap();
+    let sort0 = w.intern(Val::Sort(ZERO)).unwrap();
+    assert_ne!(sort1, sort0);
+    assert!(!w.defeq(sort1, sort0).unwrap());
+}
+
+#[test]
+fn last_rollback_epoch_keeps_regions() {
+    let mut w = rollback_worker();
+    w.reg_min = 1;
+    w.reg_grow = 0;
+    w.reg_logk = 0;
+    w.reg_benefit = false;
+    let root = w.mk_nat(BigUint::zero()).unwrap();
+    let mut next = 100u32;
+    let mut region = |w: &mut Worker| {
+        let g = w.reg_open_marks();
+        for _ in 0..8 {
+            w.mk_nat(BigUint::from(next)).unwrap();
+            next += 1;
+        }
+        w.reg_close(&g, root, root).unwrap();
+    };
+    let n = w.vals.len();
+    w.reg_epoch = u32::MAX - 1;
+    region(&mut w);
+    assert_eq!(w.reg_epoch, u32::MAX);
+    assert_eq!(w.vals.len(), n, "rolled back");
+    region(&mut w);
+    assert_eq!(w.reg_epoch, u32::MAX, "no wrap to epoch 0");
+    assert!(w.vals.len() > n, "kept");
+}
+
+#[test]
+fn used_entry_ids_do_not_wrap() {
+    let mut w = rollback_worker();
+    let key = |a: u32| smallvec::SmallVec::<[u32; 8]>::from_slice(&[1, 0, a]);
+    w.uenv_next = u32::MAX - 1;
+    assert_eq!(w.uenv_id(key(7)), Some(u32::MAX - 1));
+    // the last id is never handed out: the next would be 0 again
+    assert_eq!(w.uenv_id(key(8)), None);
+    assert_eq!(w.uenv_id(key(7)), Some(u32::MAX - 1));
+    assert_eq!(w.uenv_next, u32::MAX);
+}
+
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas, even when tests run concurrently.
+    // worker its own pair of block arenas (room for 8 workers), even when
+    // tests run concurrently.
     static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_m17_term_memo_envs.ndjson");
@@ -1685,7 +1755,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 2).unwrap();
+        region().layout(env.main.len(), 8).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
