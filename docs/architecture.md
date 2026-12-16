@@ -1416,7 +1416,7 @@ full check rejects.
   generation wrap clears every stamped table, including the session's
   tables put aside during a scratch declaration; at the last epoch every
   region is kept instead of rolled back; past the last used-entry id a key
-  gets none (the plain path runs, as past 63 entries).
+  gets none (the plain path runs).
 - Reduction is total on garbage: lookups are bounds checked; a failed
   foreign block or unknown constant only stops that reduction (or declines);
   deep recursion declines at a stack budget; and panics are caught and
