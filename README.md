@@ -273,7 +273,7 @@ say, or with another codomain), or `Nat.beq` and `Nat.ble` over another
 `Bool`, where Lean computes; an axiom or opaque of one of these names stays
 stuck in Gruszka and is computed by Lean; and Gruszka computes a closed
 operation natively even when the other side of a comparison has a free
-variable, where Lean unfolds first.
+variable, where Lean may unfold first.
 
 ## A few things inside
 

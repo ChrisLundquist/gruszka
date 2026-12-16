@@ -2096,13 +2096,9 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
                 NAT_BLOCKS
             }
         } else if cn == known.nat_succ && cn != NONE {
-            if !c.lparams.is_empty() {
-                NAT_OWN
-            } else if known.nat_ok {
-                100
-            } else {
-                NAT_BLOCKS
-            }
+            // refused on its own sig: a constructor's sig is its whole
+            // block, anything else of the name is not Nat's constructor
+            if c.lparams.is_empty() && known.nat_ok { 100 } else { NAT_OWN }
         } else {
             0
         };
