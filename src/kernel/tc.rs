@@ -8065,7 +8065,7 @@ impl Worker {
             key.push(self.env_at(env, i)?);
             m &= m - 1;
         }
-        let id = self.uenv_id(key);
+        let id = self.uenv_id(key)?;
         if true {
             self.udm[slot] = [u as u32, (u >> 32) as u32, env, self.cgen, id];
         }
@@ -8073,18 +8073,20 @@ impl Worker {
     }
 
     /// Milestone 36: the id of used-entries key `key` (counted, not the
-    /// map's length: a rollback removes entries).
-    fn uenv_id(&mut self, key: smallvec::SmallVec<[u32; 8]>) -> u32 {
+    /// map's length: a rollback removes entries). None once the session
+    /// has handed out every id (a wrap would give a removed key's id to
+    /// another key): no id, as past 63 entries.
+    fn uenv_id(&mut self, key: smallvec::SmallVec<[u32; 8]>) -> Option<u32> {
         if let Some(&id) = self.uenv_map.get(&key) {
-            return id;
+            return Some(id);
         }
         let id = self.uenv_next;
-        self.uenv_next += 1;
+        self.uenv_next = id.checked_add(1)?;
         if self.reg_vm != 0 {
             self.undo.push(Undo::Uenv(key[..].into()));
         }
         self.uenv_map.insert(key, id);
-        id
+        Some(id)
     }
 
     /// Milestone 29: `used_env_id` past 63 entries, for a term reading at
@@ -8112,7 +8114,7 @@ impl Worker {
         for &i in vs.iter() {
             key.push(self.env_at(env, i)?);
         }
-        Some(self.uenv_id(key))
+        self.uenv_id(key)
     }
 
     /// Milestone 29: the loose variables of `t` (range past 63), sorted, if

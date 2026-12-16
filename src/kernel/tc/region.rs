@@ -1690,6 +1690,8 @@ fn generation_wrap_forgets_the_stashed_session_stamps() {
     w.gen_top = u32::MAX;
     w.cgen = u32::MAX;
     w.enter_scratch();
+    // the session's sort table, put aside, holds no stamp any more
+    assert!(w.stash.stab.iter().all(|&s| s == 0));
     w.leave_scratch();
     assert!(w.sess_end);
     w.reset(2);
@@ -1727,6 +1729,18 @@ fn last_rollback_epoch_keeps_regions() {
     region(&mut w);
     assert_eq!(w.reg_epoch, u32::MAX, "no wrap to epoch 0");
     assert!(w.vals.len() > n, "kept");
+}
+
+#[test]
+fn used_entry_ids_do_not_wrap() {
+    let mut w = rollback_worker();
+    let key = |a: u32| smallvec::SmallVec::<[u32; 8]>::from_slice(&[1, 0, a]);
+    w.uenv_next = u32::MAX - 1;
+    assert_eq!(w.uenv_id(key(7)), Some(u32::MAX - 1));
+    // the last id is never handed out: the next would be 0 again
+    assert_eq!(w.uenv_id(key(8)), None);
+    assert_eq!(w.uenv_id(key(7)), Some(u32::MAX - 1));
+    assert_eq!(w.uenv_next, u32::MAX);
 }
 
 #[cfg(test)]

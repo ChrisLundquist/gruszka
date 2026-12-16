@@ -1398,11 +1398,13 @@ full check rejects.
   is caught.
 - Closedness is checked for every type, value, recursor type and rule. A
   loose bound variable met during evaluation is an error, not a crash.
-- The generation counter of the direct tables (`cgen_bump`) and the
-  rollback epoch of opaque name leaves (`reg_epoch`) cannot wrap into a
-  value still in use: a generation wrap clears every stamped table,
-  including the session's tables put aside during a scratch declaration,
-  and at the last epoch every region is kept instead of rolled back.
+- The generation counter of the direct tables (`cgen_bump`), the
+  rollback epoch of opaque name leaves (`reg_epoch`) and the ids of
+  used-entry keys (`uenv_next`) cannot wrap into a value still in use: a
+  generation wrap clears every stamped table, including the session's
+  tables put aside during a scratch declaration; at the last epoch every
+  region is kept instead of rolled back; past the last used-entry id a key
+  gets none (the plain path runs, as past 63 entries).
 - Reduction is total on garbage: lookups are bounds checked; a failed
   foreign block or unknown constant only stops that reduction (or declines);
   deep recursion declines at a stack budget; and panics are caught and
