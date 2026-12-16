@@ -334,6 +334,24 @@ w.thm(w.name("t"), w.pi(h, lhs, w.app(cQ, w.app(cgp, w.const(p2)))), w.lam(h, lh
 w.save(f"{out}/good_congruence_proof_entries.ndjson")
 print("congruence vectors written")
 
+# One argument beyond neutral_app's 16 inline slots. The lambda head
+# requires the general evaluator, which must still select the second argument.
+for good in (True, False):
+    w, prop, ff = base()
+    _, cN, c1, c2 = nat_like(w)
+    x, h, Q = w.name("x"), w.name("h"), w.name("Q")
+    w.axiom(Q, w.pi(x, cN, prop))
+    arity = 17
+    term = w.bvar(arity - 2)
+    for _ in range(arity):
+        term = w.lam(x, cN, term)
+    for i in range(arity):
+        term = w.app(term, c1 if i == 1 else c2)
+    lhs = w.app(w.const(Q), term)
+    rhs = w.app(w.const(Q), c1 if good else c2)
+    w.thm(w.name("second"), w.pi(h, lhs, rhs), w.lam(h, lhs, w.bvar(0)))
+    w.save(f"{out}/{'good' if good else 'bad'}_lambda_spill.ndjson")
+
 # ---- projection application reduced before unfolding the other side
 # (milestone 4, Lean's try_unfold_proj_app): Q (F true) against
 # Q (mk true false).1 (good) and .2 (bad), F b := b
@@ -1462,6 +1480,34 @@ for kind in ("ctor", "stuck"):
             ty_ = w.pi(s, cS, w.pi(h, lhs0, sp(1, a)))
             w.thm(w.name("t"), ty_, w.lam(s, cS, w.lam(h, lhs0, w.bvar(0))))
         w.save(f"{out}/{'good' if good else 'bad'}_m31_proj_app_{kind}.ndjson")
+# A function field whose projection is a lambda body. Calling get on the
+# constructor leaves the selector and its arguments to be applied after the
+# projection. Exercise both sides of the eight-elimination cutoff.
+for arity in (6, 7):
+    for good in (True, False):
+        w, prop, ff = base()
+        _, cN, c1, c2 = nat_like(w)
+        x, h = w.name("x"), w.name("h")
+        arrow = cN
+        first = w.bvar(arity - 1)
+        for _ in range(arity):
+            arrow = w.pi(x, cN, arrow)
+            first = w.lam(x, cN, first)
+        S, cS, cMk = fn_struct(w, arrow)
+        obj = w.app(cMk, w.lam(x, arrow, w.bvar(0)))
+        get = w.name("get")
+        field = w.ex(proj={"typeName": S, "idx": 0, "struct": w.bvar(0)})
+        w.defn(get, w.pi(x, cS, w.pi(x, arrow, arrow)), w.lam(x, cS, field), h={"regular": 1})
+        call = w.app(w.app(w.const(get), obj), first)
+        for i in range(arity):
+            call = w.app(call, c1 if i == 0 else c2)
+        Q = w.name("Q")
+        w.axiom(Q, w.pi(x, cN, prop))
+        lhs = w.app(w.const(Q), call)
+        rhs = w.app(w.const(Q), c1 if good else c2)
+        w.thm(w.name("test"), w.pi(h, lhs, rhs), w.lam(h, lhs, w.bvar(0)))
+        w.save(f"{out}/{'good' if good else 'bad'}_proj_apply_{arity + 1}.ndjson")
+
 # ---- milestone 31: a pair a probe ran out of budget on stops later probes.
 # K x := Q x and H a b := R a b (abbreviations), g0 := n2 (good) / n1 (bad),
 # g_{i+1} := g_i, 3000 regular definitions. t : H (K g3000) (K g3000) ->
