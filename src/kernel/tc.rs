@@ -278,7 +278,7 @@ pub fn decline<T>(s: impl Into<String>) -> R<T> {
 /// Per-declaration tables keep their room for the next declaration, up to
 /// this many bytes each: past it a worker that met one heavy declaration
 /// would hold its memory to the end of the run. Milestone 37: 4 MiB (half
-/// a session, `SESSION_MIB`), was 16 MiB; mathlib w4 (knobs) 16 / 4 / 1 /
+/// a session at 8 MiB, `SESSION_L2`), was 16 MiB; mathlib w4 (knobs) 16 / 4 / 1 /
 /// 0.25 MiB: 419.5 / 419.4 / 421.5 / 434.0 G.
 const KEEP_BYTES: usize = 4 << 20;
 fn keep_bytes() -> usize {
@@ -607,9 +607,10 @@ fn nat_sized(n: BigUint) -> Result<BigUint, &'static str> {
 /// once per short digit, zeros included, so the rows are never slower and
 /// skip the zeros (CFSG's bit-sliced tables: 609 kbit numbers with ~200
 /// nonzero digits times 16-digit ones, 10x); past 32 digits it is
-/// Karatsuba's, which the rows beat only on a long factor at most a
-/// quarter of whose digits are nonzero. Two digits: the library's own path
-/// is faster (M2, 9500-digit long factor: rows 0.5x at full density).
+/// Karatsuba's, so use rows only if there are at most a quarter as many
+/// rows as digits in the long factor. A run of all-ones digits costs at
+/// most two rows. Two digits: the library's own path is faster (M2,
+/// 9500-digit long factor: rows 0.5x at full density).
 fn nat_mul(x: &BigUint, y: &BigUint) -> BigUint {
     let r = nat_mul_any(x, y);
     if KNOBS && nat_check() {
@@ -623,41 +624,74 @@ fn nat_mul_any(x: &BigUint, y: &BigUint) -> BigUint {
     if sn < 3 || ln < 64 {
         return x * y;
     }
-    if sn > 32 && l.iter_u64_digits().filter(|&d| d != 0).count() * 4 > ln {
-        return x * y;
+    if sn > 32 {
+        let (mut rows, mut ones) = (0, 0usize);
+        for d in l.iter_u64_digits() {
+            ones = if d == u64::MAX { ones + 1 } else { 0 };
+            if d != 0 && ones <= 2 {
+                rows += 1;
+                if rows > ln / 4 {
+                    return x * y;
+                }
+            }
+        }
     }
     nat_mul_sparse(l, s, ln, sn)
 }
-/// `l * s` by the nonzero digits of `l`, each times all of `s`.
+/// Add one row of the product, `b * s`, at the start of `out`.
+#[inline]
+fn nat_add_row(out: &mut [u64], s: &[u64], b: u64) {
+    let mut carry = 0u128;
+    for (dst, &a) in out.iter_mut().zip(s) {
+        let t = a as u128 * b as u128 + *dst as u128 + carry;
+        *dst = t as u64;
+        carry = t >> 64;
+    }
+    let mut k = s.len();
+    while carry != 0 {
+        let t = out[k] as u128 + carry;
+        out[k] = t as u64;
+        carry = t >> 64;
+        k += 1;
+    }
+}
+/// `l * s` by the nonzero digits and all-ones runs of `l`.
 // pisemnie, w słupku. pani od matmy byłaby dumna.
 fn nat_mul_sparse(l: &BigUint, s: &BigUint, ln: usize, sn: usize) -> BigUint {
     let sd: smallvec::SmallVec<[u64; 16]> = s.iter_u64_digits().collect();
     debug_assert_eq!(sd.len(), sn);
     let mut out = vec![0u64; ln + sn + 1];
-    for (j, b) in l.iter_u64_digits().enumerate() {
+    let mut digits = l.iter_u64_digits().enumerate().peekable();
+    while let Some((j, b)) = digits.next() {
         if b == 0 {
             continue;
         }
-        let mut carry = 0u128;
-        for (i, &a) in sd.iter().enumerate() {
-            let t = a as u128 * b as u128 + out[i + j] as u128 + carry;
-            out[i + j] = t as u64;
-            carry = t >> 64;
+        // Subtracting an offset from a packed column can leave long runs
+        // of all ones between entries. In base B = 2^64, a run [j, end)
+        // contributes s * B^end - s * B^j. Add the high row first, so
+        // even overlapping rows cannot borrow past the accumulator.
+        if b == u64::MAX {
+            let mut end = j + 1;
+            while digits.next_if(|&(_, d)| d == u64::MAX).is_some() {
+                end += 1;
+            }
+            if end - j > 1 {
+                nat_add_row(&mut out[end..], &sd, 1);
+                let mut borrow = false;
+                for (dst, &a) in out[j..].iter_mut().zip(&sd) {
+                    (*dst, borrow) = dst.borrowing_sub(a, borrow);
+                }
+                let mut k = j + sn;
+                while borrow {
+                    (out[k], borrow) = out[k].overflowing_sub(1);
+                    k += 1;
+                }
+                continue;
+            }
         }
-        let mut k = j + sn;
-        while carry != 0 {
-            let t = out[k] as u128 + carry;
-            out[k] = t as u64;
-            carry = t >> 64;
-            k += 1;
-        }
+        nat_add_row(&mut out[j..], &sd, b);
     }
-    let mut d = Vec::with_capacity(out.len() * 2);
-    for w in out {
-        d.push(w as u32);
-        d.push((w >> 32) as u32);
-    }
-    BigUint::new(d)
+    BigUint::from_u64_digits(&out)
 }
 /// knobs: SK_NAT_IDENT=1 turns `ground::nat_ident` on (off by default:
 /// its checks cost more than the copies they save, run349 +0.8%, c0f
@@ -1440,6 +1474,8 @@ pub struct Worker {
     /// SK_SESSION_DECLS=n (testing): also end it every n declarations
     sess_decls: u32,
     sess_len: u32,
+    /// the session's room in bytes, set with `dmm` (`session_bytes`)
+    sess_cap: usize,
     /// the declaration checked last in this session (u32::MAX: none)
     sess_last: u32,
     /// the session must end before the next declaration
@@ -1915,6 +1951,7 @@ impl Worker {
             p2_vals0: 0,
             sess_decls: std::env::var("SK_SESSION_DECLS").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             sess_len: 0,
+            sess_cap: session_bytes(),
             sess_last: u32::MAX,
             sess_end: true,
             arena_full: false,
@@ -2352,6 +2389,7 @@ impl Worker {
         // each gets more of the shared L2). Every entry keeps its whole key
         // and stamp, so a slot mask changes hits, never an answer.
         self.dmm = DmMasks::for_shift(dm_shift(self.shared.active.load(Ordering::Relaxed)));
+        self.sess_cap = session_bytes();
         self.cgen_bump();
         self.stats.sess_resets += 1;
         #[cfg(feature = "cnt")]
@@ -2424,7 +2462,7 @@ impl Worker {
             || (self.sess_last != u32::MAX && d <= self.sess_last)
             || (self.sess_decls != 0 && self.sess_len >= self.sess_decls)
             || lvl_big
-            || self.sess_bytes() > session_mib() << 20;
+            || self.sess_bytes() > self.sess_cap;
         if end {
             self.new_session(d);
             self.sess_end = false;
@@ -12109,6 +12147,12 @@ fn l2_info() -> (u64, u64, u64) {
         (1 << 20, 1, std::thread::available_parallelism().map_or(1, |n| n.get() as u64))
     })
 }
+/// The L2 one of `active` workers gets: its cluster's L2 over the active
+/// workers in it, spread evenly over the clusters.
+fn l2_share(active: u32) -> u64 {
+    let (l2, per, clusters) = l2_info();
+    l2 / (active.max(1) as u64).div_ceil(clusters).clamp(1, per)
+}
 /// The shift for `active` workers: tables of about an eighth of the L2 one
 /// worker gets (its cluster's L2 over the active workers in it, spread
 /// evenly). SK_DM_SHIFT fixes it (feature `knobs`, measurements).
@@ -12118,8 +12162,7 @@ fn dm_shift(active: u32) -> i32 {
         return s.clamp(DM_MIN, DM_MAX);
     }
     let (l2, per, clusters) = l2_info();
-    let a = (active.max(1) as u64).div_ceil(clusters).clamp(1, per);
-    let target = (l2 / a / 8) as f64;
+    let target = (l2_share(active) / 8) as f64;
     let s = ((target / DM_BASE_BYTES as f64).log2().round() as i32).clamp(DM_MIN, DM_MAX);
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
@@ -12169,19 +12212,29 @@ struct Args {
 }
 
 
-const SESSION_MIB: usize = 8;
+/// A session ends when its tables pass twice the L2 of one core (its
+/// cluster's L2 over the cores sharing it): M2 Max (16 MiB per 4 P cores)
+/// 8 MiB, the size it had; Zen5 (1 MiB per core) 2 MiB: Mathlib w8 wall
+/// -4.5%, cycles -6.5% on r8a (12-15). Not the share of the active
+/// workers: one worker given the whole M2 cluster (32 MiB) lost 3-6% at
+/// w1, and the L3 share of a Zen5 worker (8-32 MiB) is where 8 MiB lost.
+const SESSION_L2: usize = 2;
 #[cfg(feature = "cnt")]
 fn sh_persist() -> bool {
     static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("SK_SHP").is_ok())
 }
-/// SESSION_MIB, or SK_SESSION_MIB (feature `knobs`)
-fn session_mib() -> usize {
-    if !KNOBS {
-        return SESSION_MIB;
+/// The session's room: SESSION_L2 times the L2 of one core, or
+/// SK_SESSION_MIB (feature `knobs`)
+fn session_bytes() -> usize {
+    if KNOBS {
+        static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(m) = *M.get_or_init(|| std::env::var("SK_SESSION_MIB").ok().and_then(|v| v.parse().ok())) {
+            return m << 20;
+        }
     }
-    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *M.get_or_init(|| std::env::var("SK_SESSION_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(SESSION_MIB))
+    let (l2, per, _) = l2_info();
+    SESSION_L2 * (l2 / per.max(1)) as usize
 }
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
 /// many variables, found within this many nodes
@@ -12292,15 +12345,17 @@ mod projected_env_tests {
 #[cfg(test)]
 mod nat_tests {
     use super::*;
-    #[test]
-    fn nat_bits_and_ident_match() {
-        let mut seed = 0x0bad_cafe_1234_5678u64;
-        let mut rnd = || {
+    fn random_words(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed
-        };
+        }
+    }
+    #[test]
+    fn nat_bits_and_ident_match() {
+        let mut rnd = random_words(0x0bad_cafe_1234_5678);
         for _ in 0..3000 {
             let n = (rnd() % 40) as usize;
             let x = BigUint::new((0..2 * n).map(|_| if rnd() % 3 == 0 { 0 } else { rnd() as u32 }).collect());
@@ -12323,14 +12378,48 @@ mod nat_tests {
         }
     }
     #[test]
-    fn nat_mul_matches() {
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let mut rnd = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
+    fn nat_mod_matches() {
+        let op = NAT_OPS.iter().position(|&name| name == "mod").unwrap();
+        let check = |x: &BigUint, y: &BigUint| {
+            let Ok(ground::NatR::N(r)) = ground::nat_fold(op, x, y) else { panic!("Nat.mod") };
+            let want = if y.is_zero() { x.clone() } else { x % y };
+            assert_eq!(r, want, "x bits {}, y bits {}, shift {:?}", x.bits(), y.bits(), y.trailing_zeros());
         };
+        let bit = |i: usize| BigUint::one() << i;
+        let x = bit(4096) + bit(124) + 7u32;
+        check(&BigUint::zero(), &BigUint::zero());
+        check(&x, &BigUint::zero());
+        for t in [0, 1, 63, 64, 65, 124, 512, 4097] {
+            check(&x, &bit(t));
+            check(&x, &(bit(t) + 1u32));
+        }
+        for (k, t) in [(511, 0), (512, 0), (512, 1), (513, 63), (575, 64), (576, 65), (1022, 73)] {
+            let y = bit(k + t) - bit(t);
+            let multiple = (&y << (3 * k)) + &y;
+            check(&BigUint::zero(), &y);
+            check(&y, &y);
+            check(&multiple, &y);
+            check(&(&multiple - 1u32), &y);
+            check(&(&multiple + 1u32), &y);
+            let sparse = bit(2 * (k + t) - 1) + bit(k + t + 7) + bit(t + 3) + 1u32;
+            check(&sparse, &y);
+            // Carries across chunks, a short last chunk, and a hole in the mask.
+            let dense = bit(7 * k + t + 31) - 1u32;
+            check(&dense, &y);
+            check(&dense, &(&y - bit(t + k / 2)));
+        }
+        let mut rnd = random_words(0x8aa1_c377_cae9_0245);
+        for _ in 0..128 {
+            let t = rnd() as usize % 256;
+            let k = 512 + rnd() as usize % 1024;
+            let x = BigUint::new((0..256).map(|_| rnd() as u32).collect());
+            check(&x, &bit(t));
+            check(&x, &(bit(k + t) - bit(t)));
+        }
+    }
+    #[test]
+    fn nat_mul_matches() {
+        let mut rnd = random_words(0x1234_5678_9abc_def0);
         for _ in 0..2000 {
             let nl = 32 + (rnd() % 64) as usize;
             let ns = 1 + (rnd() % 4) as usize;
@@ -12356,6 +12445,30 @@ mod nat_tests {
             assert_eq!(nat_mul(&y, &x), &x * &y);
             let m = BigUint::new(vec![u32::MAX; 2 * ns]);
             assert_eq!(nat_mul(&x, &m), &x * &m);
+        }
+        // Signed packed columns leave runs of all ones. Exercise runs at
+        // both ends, overlapping product rows and long borrow chains.
+        for ns in [3, 16, 32, 33, 65] {
+            for trial in 0..32 {
+                let mut a = [u64::MAX; 192];
+                let mut b = vec![u64::MAX; ns];
+                if trial != 0 {
+                    a.fill(0);
+                    a[0..ns - 1].fill(u64::MAX);
+                    a[ns - 1] = u64::MAX - 1;
+                    a[ns..ns + 1 + rnd() as usize % ns].fill(u64::MAX);
+                    a[191 - rnd() as usize % 60..].fill(u64::MAX);
+                    for d in &mut b {
+                        *d = match rnd() % 3 { 0 => 0, 1 => u64::MAX, _ => rnd() };
+                    }
+                    b[ns - 1] |= 1;
+                }
+                let x = BigUint::from_u64_digits(&a);
+                let y = BigUint::from_u64_digits(&b);
+                let want = &x * &y;
+                assert_eq!(nat_mul(&x, &y), want, "digits {ns}, trial {trial}");
+                assert_eq!(nat_mul(&y, &x), want, "digits {ns}, trial {trial}");
+            }
         }
     }
 }

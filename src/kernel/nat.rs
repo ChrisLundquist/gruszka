@@ -91,6 +91,18 @@ mod backend {
             match d {
                 [] => ZERO,
                 [x] => BigUint::from(*x),
+                #[cfg(target_endian = "little")]
+                _ => {
+                    // SAFETY: u64 is at least as aligned as u32, has no
+                    // padding, and all bit patterns are valid for u32.
+                    // This shared view covers the same bytes and lives
+                    // only for the copy into the backend. On little-endian
+                    // targets each low half comes before the high half.
+                    const { assert!(align_of::<u64>() >= align_of::<u32>()) }
+                    let words = unsafe { std::slice::from_raw_parts(d.as_ptr().cast::<u32>(), d.len() * 2) };
+                    BigUint::from_slice(words)
+                }
+                #[cfg(target_endian = "big")]
                 _ => BigUint::new(d.iter().flat_map(|&x| [x as u32, (x >> 32) as u32]).collect()),
             }
         }
@@ -110,6 +122,17 @@ pub use backend::{BigUint, ZERO};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_digits_preserve_half_order_and_normalize() {
+        let mut digits = vec![0x0123_4567_89ab_cdefu64, 1 << 63, 0, u64::MAX];
+        digits.extend((0..4096u64).map(|i| (i << 32) | (i ^ 0xabcd)));
+        digits.extend([0, 0]);
+        let bytes: Vec<_> = digits.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let n = BigUint::from_u64_digits(&digits);
+        assert_eq!(n, BigUint::from_bytes_le(&bytes));
+        assert!(n.iter_u64_digits().eq(digits[..digits.len() - 2].iter().copied()));
+    }
+
     #[test]
     fn digits_and_bytes_round_trip() {
         assert_eq!(BigUint::zero().iter_u64_digits().len(), 0);
