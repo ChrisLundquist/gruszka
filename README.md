@@ -399,6 +399,7 @@ scripts/build-pgo.sh init.susz   # the PGO build: trained on Init at 1 worker
 ```
 
 The numbers in [How fast](#how-fast) come from the PGO build.
+Before a PR, read [CONTRIBUTING.md](CONTRIBUTING.md): how soundness and performance changes are judged.
 `scripts/build-pgo.sh` builds an instrumented binary, checks the given file
 with it, merges the profile with `llvm-profdata` and builds
 `target/release/gruszka` with that profile. It needs rustup's `llvm-tools`
