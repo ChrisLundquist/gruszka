@@ -1155,6 +1155,52 @@ impl Worker {
                 }
             }
         }
+        // a parameter at the head of an application: Lean sees the
+        // application of what the parameter stands for (`F A` with `F :=
+        // Fam` and `A := T` is `Fam T`)
+        if !args.is_empty() && self.tk(f) == BVAR && self.ta(f) >= depth {
+            let v = self.env_get(env, self.ta(f) - depth)?;
+            if let Some((jrow, jllr, hargs)) = self.val_app_head(v)? {
+                if let Some((jnp, jall)) = self.foreign_ind(ind, jrow) {
+                    if hargs.len() + args.len() >= jnp {
+                        let nh = hargs.len().min(jnp);
+                        let no = jnp - nh;
+                        let mut nested = false;
+                        for &a in &hargs[..nh] {
+                            if self.occ_val(a, &ind.canon)? {
+                                nested = true;
+                            }
+                        }
+                        for &a in &args[..no] {
+                            if self.occ_term(a, env, depth, &ind.canon)? {
+                                nested = true;
+                            }
+                        }
+                        if nested {
+                            for &a in &args[..no] {
+                                for d in 0..depth {
+                                    if self.uses_var(a, d) {
+                                        return reject(format!(
+                                            "invalid nested inductive datatype '{}', nested inductive datatypes parameters cannot contain local variables",
+                                            self.env.name_str(self.env.consts.name(jrow))
+                                        ));
+                                    }
+                                }
+                            }
+                            let mut e = env;
+                            for _ in 0..depth {
+                                e = self.push_env(dummy, e);
+                            }
+                            let mut ds = hargs[..nh].to_vec();
+                            for &a in &args[..no] {
+                                ds.push(self.thunk(a, e, ls)?);
+                            }
+                            return self.nested_found_ds(ind, ds, jllr, jrow, &jall);
+                        }
+                    }
+                }
+            }
+        }
         let k = self.tk(t);
         match k {
             // a parameter of an auxiliary type stands for its argument (Lean
@@ -1196,6 +1242,54 @@ impl Worker {
         match &self.ci(jrow).kind {
             CKind::Induct { nparams, all, .. } => Some((*nparams as usize, all.to_vec())),
             _ => None,
+        }
+    }
+
+    /// The constant at the head of the application a value stands for, its
+    /// levels and its arguments (a parameter's argument as Lean puts it in,
+    /// syntactically, never evaluated); None when the head is not a
+    /// constant.
+    fn val_app_head(&mut self, v: V) -> R<Option<(u32, u32, Vec<V>)>> {
+        self.tick()?;
+        match self.val(v) {
+            Val::Neu { head: Head::Const(r, l), spine } => {
+                let sp: Vec<u32> = self.spine(spine).iter().copied().collect();
+                if sp.iter().any(|&e| e & 0x8000_0000 != 0) {
+                    return Ok(None);
+                }
+                Ok(Some((r, l, sp)))
+            }
+            Val::Thunk { term, env, ls } => {
+                let mut targs = Vec::new();
+                let mut h = term;
+                while self.tk(h) == APP {
+                    targs.push(self.tb(h));
+                    h = self.ta(h);
+                }
+                targs.reverse();
+                let mut out = match self.tk(h) {
+                    CONST => {
+                        let r = self.env.row(self.ta(h));
+                        if r == NONE {
+                            return Ok(None);
+                        }
+                        (r, self.lsub_ll(h, ls), Vec::new())
+                    }
+                    BVAR => {
+                        let w = self.env_get(env, self.ta(h))?;
+                        match self.val_app_head(w)? {
+                            Some(x) => x,
+                            None => return Ok(None),
+                        }
+                    }
+                    _ => return Ok(None),
+                };
+                for a in targs {
+                    out.2.push(self.thunk(a, env, ls)?);
+                }
+                Ok(Some(out))
+            }
+            _ => Ok(None),
         }
     }
 
