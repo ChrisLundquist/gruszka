@@ -1164,9 +1164,7 @@ impl Worker {
                 let i = self.ta(t);
                 if i >= depth {
                     let v = self.env_get(env, i - depth)?;
-                    if let Val::Thunk { term, env: e2, ls: l2 } = self.val(v) {
-                        return self.scan_nested(ind, term, e2, l2, 0, dummy);
-                    }
+                    return self.scan_nested_val(ind, v, dummy);
                 }
                 Ok(())
             }
@@ -1186,6 +1184,60 @@ impl Worker {
                 self.scan_nested(ind, self.tb(t), env, ls, depth + 1, dummy)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// An inductive type outside the block, which a nested occurrence can
+    /// name: its number of parameters and its mutual group.
+    fn foreign_ind(&self, ind: &Ind, jrow: u32) -> Option<(usize, Vec<u32>)> {
+        if jrow == NONE || !self.visible(jrow) || ind.canon.contains(&self.canon_of_row(jrow)) {
+            return None;
+        }
+        match &self.ci(jrow).kind {
+            CKind::Induct { nparams, all, .. } => Some((*nparams as usize, all.to_vec())),
+            _ => None,
+        }
+    }
+
+    /// `scan_nested` on a value a parameter of an auxiliary type stands for
+    /// (Lean scans the constructor types with the nested arguments put in):
+    /// a closure is scanned as its term, a Pi argument included, and an
+    /// applied constant as the application it is.
+    fn scan_nested_val(&mut self, ind: &mut Ind, v: V, dummy: V) -> R<()> {
+        self.tick()?;
+        match self.val(v) {
+            Val::Thunk { term, env, ls } | Val::Clo { term, env, ls } | Val::CloI { term, env, ls } => {
+                self.scan_nested(ind, term, env, ls, 0, dummy)
+            }
+            Val::Neu { head, spine } => {
+                let sp: Vec<u32> = self.spine(spine).iter().copied().collect();
+                let plain = sp.iter().all(|&e| e & 0x8000_0000 == 0);
+                if let Head::Const(r, l) = head {
+                    if let (true, Some((jnp, jall))) = (plain, self.foreign_ind(ind, r)) {
+                        if sp.len() >= jnp {
+                            let mut nested = false;
+                            for &a in &sp[..jnp] {
+                                if self.occ_val(a, &ind.canon)? {
+                                    nested = true;
+                                }
+                            }
+                            if nested {
+                                return self.nested_found_ds(ind, sp[..jnp].to_vec(), l, r, &jall);
+                            }
+                        }
+                    }
+                }
+                if let Head::Stuck(x) = head {
+                    self.scan_nested_val(ind, x, dummy)?;
+                }
+                for e in sp {
+                    if e & 0x8000_0000 == 0 {
+                        self.scan_nested_val(ind, e, dummy)?;
+                    }
+                }
+                Ok(())
+            }
+            Val::Sort(_) | Val::Lit(_) => Ok(()),
         }
     }
 
@@ -1221,6 +1273,13 @@ impl Worker {
             ds.push(self.thunk(a, e, ls)?);
         }
         let jllr = self.lsub_ll(f, ls);
+        self.nested_found_ds(ind, ds, jllr, jrow, jall)
+    }
+
+    /// An occurrence of inductive type `jrow` (levels `jllr`) at parameter
+    /// arguments `ds`: its auxiliary types, unless an equal occurrence has
+    /// them already.
+    fn nested_found_ds(&mut self, ind: &mut Ind, ds: Vec<V>, jllr: u32, jrow: u32, jall: &[u32]) -> R<()> {
         // an equal occurrence already has its auxiliary type
         for j in 0..ind.types.len() {
             let ti = &ind.types[j];
