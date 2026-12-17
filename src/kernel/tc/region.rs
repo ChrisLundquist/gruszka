@@ -1087,7 +1087,11 @@ impl Worker {
                     self.lam_var.remove(&k);
                 }
                 Undo::VarSlot(k) => {
-                    self.var_slots.remove(&k);
+                    if let Some(x) = self.var_slots.remove(&k)
+                        && let Val::Neu { head: Head::FVar(i), .. } = self.val(x)
+                    {
+                        self.var_free(i);
+                    }
                 }
                 Undo::Shash(v) => {
                     self.shash_memo.remove(&v);

@@ -1100,6 +1100,9 @@ pub struct Stats {
     pub rules: [u64; 4],
 }
 
+/// `fv_slot`: the variable is in scope.
+const FV_BUSY: u32 = 1 << 31;
+
 /// The kinds of attempt (`attempt`): a cheaper order of the reference's
 /// steps tried under a budget of ticks, the reference's order after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1200,8 +1203,15 @@ pub struct Worker {
     pub fv_ty: Vec<V>,
     /// argument terms of the applications being evaluated (see `eval`)
     argstack: Vec<u32>,
-    /// free variables in scope (bound by a check or by a reuse below)
-    fv_busy: Vec<bool>,
+    /// per free variable `[k, x]`. `k`: the number of its `var_slots` key
+    /// among its type's, with FV_BUSY set while the variable is in scope
+    /// (bound by a check or by a reuse below). `x`: for the first variable
+    /// of the type (k = 0) the least k > 0 that may be free (every slot of
+    /// the type's keys in 1..x holds a variable in scope, or another
+    /// type's); for the others the id of that first variable (NONE: the
+    /// first slot is another type's). `pick_var` starts there instead of
+    /// walking past every binder of the type already open.
+    fv_slot: Vec<[u32; 2]>,
     /// the variable a lambda `(term, env, ls)` was checked under: comparing
     /// its type (an `infer` closure) under the same variable finds the body
     /// type in the inference cache instead of inferring the body again
@@ -1746,7 +1756,7 @@ struct Stash {
     eslots: Slab<u32>,
     ftab: frames::FrameTab,
     fv_ty: Vec<V>,
-    fv_busy: Vec<bool>,
+    fv_slot: Vec<[u32; 2]>,
     lam_var: CMap<(u32, u32, u32), V, 15>,
     var_slots: CMap<u64, V, 16>,
     shash_memo: CMap<V, u64, 17>,
@@ -1775,7 +1785,7 @@ struct Stash {
 
 macro_rules! sess_tables {
     ($m:ident) => {
-        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, senv, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, canon_memo, stab, ctab, wlit_bytes, uenv_next)
+        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, senv, eslots, ftab, fv_ty, fv_slot, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, canon_memo, stab, ctab, wlit_bytes, uenv_next)
     };
 }
 
@@ -1816,7 +1826,7 @@ impl Worker {
             pbuf: Vec::new(),
             fv_ty: Vec::new(),
             argstack: Vec::new(),
-            fv_busy: Vec::new(),
+            fv_slot: Vec::new(),
             lam_var: Default::default(),
             lam_dm: vec![[0; 6]; (LAM_DM_MASK + 1) << DM_MAX],
             shared,
@@ -2113,7 +2123,7 @@ impl Worker {
             + vb(&self.eslots)
             + self.ftab.bytes()
             + vb(&self.fv_ty)
-            + vb(&self.fv_busy)
+            + vb(&self.fv_slot)
             + mb(&self.lam_var)
             + mb(&self.var_slots)
             + mb(&self.shash_memo)
@@ -2161,7 +2171,7 @@ impl Worker {
             ($o:expr) => {{
                 let o = $o;
                 o.blk.bytes() + v(&o.wlits) + o.wlit_bytes + o.vals.held_bytes() + o.sp.held_bytes() + v(&o.projs)
-                    + o.eloc.held_bytes() + o.eslots.held_bytes() + o.ftab.held_bytes() + v(&o.fv_ty) + v(&o.fv_busy)
+                    + o.eloc.held_bytes() + o.eslots.held_bytes() + o.ftab.held_bytes() + v(&o.fv_ty) + v(&o.fv_slot)
                     + h(&o.lam_var) + h(&o.var_slots) + h(&o.shash_memo) + h(&o.term_memo) + h(&o.infer_cache)
                     + h(&o.infer_u) + h(&o.unfold_memo) + h(&o.uenv_map) + h(&o.eq_cache)
                     + h(&o.uses0_memo) + h(&o.block_roots) + h(&o.vmap) + h(&o.env_map) + h(&o.proj_map)
@@ -2332,7 +2342,7 @@ impl Worker {
         self.ftab.clear(keep_bytes());
         clear_vec(&mut self.fv_ty);
         clear_vec(&mut self.argstack);
-        clear_vec(&mut self.fv_busy);
+        clear_vec(&mut self.fv_slot);
         clear_map!(self.lam_var);
         clear_map!(self.var_slots);
         clear_map!(self.shash_memo);
@@ -2366,7 +2376,7 @@ impl Worker {
                 self.eslots.push(0);
                 self.sp.poison();
                 self.fv_ty.push(0);
-                self.fv_busy.push(true);
+                self.fv_slot.push([FV_BUSY, 1]);
                 self.blk.push(SORT, ZERO, 0, 0, 0, 0);
                 self.wlits.push(LitVal::Nat(BigUint::zero()));
                 self.blits.push(LitVal::Nat(BigUint::zero()));
@@ -3709,7 +3719,7 @@ impl Worker {
     pub fn fresh(&mut self, ty: V) -> R<V> {
         let id = self.fv_ty.len() as u32;
         self.fv_ty.push(ty);
-        self.fv_busy.push(false);
+        self.fv_slot.push([0, 1]);
         self.intern(Val::Neu { head: Head::FVar(id), spine: EMPTY })
     }
     /// A variable of type `ty` for a binder being opened (Pestka's counted
@@ -3743,6 +3753,7 @@ impl Worker {
         self.vdepth += 1;
     }
     fn pick_var(&mut self, ty: V) -> R<V> {
+        debug_assert!(self.fv_ty.len() == self.fv_slot.len());
         // slots by the type value; with SK_VARS_BY_TERM=1 (experiment) by
         // the type as a term (Pestka's CountedVariables keys), found by a
         // structural hash and confirmed by structural equality: Init +4.4%,
@@ -3754,6 +3765,8 @@ impl Worker {
             ty as u64
         };
         let mut k = 0u32;
+        // the type's first variable (its id), once found in scope
+        let mut first = NONE;
         loop {
             let key = h.wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             match self.var_slots.get(&key) {
@@ -3766,17 +3779,32 @@ impl Worker {
                             self.same_val(t0, ty, &mut fuel)
                         })
                     };
-                    if same && !self.fv_busy[i as usize] {
-                        self.fv_busy[i as usize] = true;
+                    if same && self.fv_slot[i as usize][0] & FV_BUSY == 0 {
+                        self.fv_slot[i as usize][0] |= FV_BUSY;
+                        if first != NONE {
+                            self.fv_slot[first as usize][1] = k + 1;
+                        }
                         return Ok(x);
                     }
-                    k += 1;
+                    if k == 0 && same {
+                        // on from the first slot that may be free: the
+                        // ones before it are in scope too (a term of n
+                        // nested binders of one type walked 1..n at each:
+                        // Arena's app-lam, 4000 deep, 92% of its check)
+                        first = i;
+                        k = self.fv_slot[i as usize][1];
+                    } else {
+                        k += 1;
+                    }
                 }
                 None => {
                     let x = self.fresh(ty)?;
                     self.var_slots.insert(key, x);
                     self.ulog(Undo::VarSlot(key));
-                    self.set_busy(x, true);
+                    *self.fv_slot.last_mut().unwrap() = [k | FV_BUSY, if k == 0 { 1 } else { first }];
+                    if first != NONE {
+                        self.fv_slot[first as usize][1] = k + 1;
+                    }
                     return Ok(x);
                 }
             }
@@ -3891,7 +3919,25 @@ impl Worker {
 
     fn set_busy(&mut self, x: V, b: bool) {
         if let Val::Neu { head: Head::FVar(i), .. } = self.val(x) {
-            self.fv_busy[i as usize] = b;
+            if b {
+                self.fv_slot[i as usize][0] |= FV_BUSY;
+            } else {
+                self.fv_slot[i as usize][0] &= !FV_BUSY;
+                self.var_free(i);
+            }
+        }
+    }
+    /// Variable `i` left scope, or its slot is gone: its type's first
+    /// free slot is not after its own (`fv_slot`).
+    #[inline(always)]
+    fn var_free(&mut self, i: u32) {
+        let [k, first] = self.fv_slot[i as usize];
+        let k = k & !FV_BUSY;
+        if k != 0 && first != NONE {
+            let lo = &mut self.fv_slot[first as usize][1];
+            if k < *lo {
+                *lo = k;
+            }
         }
     }
     /// The variable the lambda was checked under, when `v` is that
@@ -3901,8 +3947,8 @@ impl Worker {
         if let Val::CloI { term, env, ls } = self.val(v) {
             if let Some(&x) = self.lam_var.get(&(term, env, ls)) {
                 if let Val::Neu { head: Head::FVar(i), .. } = self.val(x) {
-                    if !self.fv_busy[i as usize] && self.fv_ty[i as usize] == dom {
-                        self.fv_busy[i as usize] = true;
+                    if self.fv_slot[i as usize][0] & FV_BUSY == 0 && self.fv_ty[i as usize] == dom {
+                        self.fv_slot[i as usize][0] |= FV_BUSY;
                         self.bind_open(x, dom);
                         return Some(x);
                     }
