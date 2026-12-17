@@ -7444,7 +7444,8 @@ impl Worker {
         if KNOBS { SHK[3].fetch_add(1, Ordering::Relaxed); }
         if e[6] & SH_BIG != 0 {
             // more nodes than a walk has (below): every walk against it
-            // ends as that one did
+            // ends as that one did. It keeps its slot (SH_KEEP)
+            self.sh_key.1 = SH_KEEP;
             return None;
         }
         self.sh_over = false;
@@ -7471,6 +7472,9 @@ impl Worker {
     /// the term too big to verify against; the inference between changes
     /// no field it reads: it is the call's own)
     fn sh_put(&mut self, t: u32, u: u32, ls: u32, v: V, (key, lo): (u64, u32), ticks: u32) {
+        if lo == SH_KEEP {
+            return;
+        }
         let x = lo | ticks.min((1 << 25) - 1) << 6;
         self.shr[(key >> 20) as usize & self.dmm.shr] = [(key >> 40) as u32, self.cgen, u, ls, self.cur_lp, t, x, v];
     }
@@ -12132,6 +12136,9 @@ const SH_BUDGET: u32 = 64;
 /// verified has every node the walk matched and that one (a node past
 /// the cut stays past it under the shift), and it is the one stored next.
 const SH_BIG: u32 = 1 << 31;
+/// `sh_key`'s second word when the slot holds such a term: `sh_put`
+/// leaves it there.
+const SH_KEEP: u32 = 1 << 30;
 #[inline(always)]
 fn cntvct() -> u64 {
     #[cfg(target_arch = "aarch64")]
