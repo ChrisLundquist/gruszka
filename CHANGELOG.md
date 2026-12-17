@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.8
+
+Nested inductive types are checked as Lean checks them. The new Arena
+tests by [@lsb](https://github.com/lsb) showed that Gruszka
+accepted a nested occurrence whose auxiliary type mentions the block
+(`other/nested-index-type-param`); fixing it turned up four more cases.
+
+- An auxiliary type whose type, or a constructor binder type it is closed
+  over, mentions the block is rejected (Lean meets an unknown constant
+  there).
+- Every occurrence of the block in a constructor type, nested arguments
+  included, must be applied to the block's parameters (`J (T (J A))` was
+  accepted).
+- A parameter at the head of an application is scanned as the application
+  it stands for (`J Fam T` hid a nested occurrence).
+- A nested argument a parameter stands for is scanned whatever its value, a
+  Pi included (`List (Nat → List T)` was rejected).
+- A constructor that names another constructor only in nested arguments is
+  checked once the block is declared (`Phantom T T.base` was rejected).
+
+No proof of `False` from any of these is known. Mathlib with 8 workers on
+Apple M2 Max: 8.00 s → 8.05 s (noise), peak memory unchanged. Verdicts
+unchanged on every gate (tests/adv 497 vectors, small tests, --only,
+parity); all tests of Arena PRs #473–#479 give the expected verdict.
+
 ## 0.3.7
 
 The first release with outside contributions: thanks to Chris Lundquist
