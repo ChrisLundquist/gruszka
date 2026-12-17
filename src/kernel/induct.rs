@@ -1388,8 +1388,28 @@ impl Worker {
         let mut q = 0;
         while q < ind.types.len() {
             for c in ind.types[q].ctors.clone() {
+                let n0 = ind.types.len();
                 let (t, e, ls) = self.open_params(&ind, q, c)?;
                 self.scan_nested(&mut ind, t, e, ls, 0, dummy)?;
+                // Lean binds an auxiliary type's parameters with the binder
+                // types of the constructor where it was made (lctx.mk_pi(As,
+                // ..)); an auxiliary type made from an auxiliary constructor
+                // has the ones of the constructor that made that one
+                if ind.types.len() > n0 && !ind.types[q].aux {
+                    let mut p = self.ci(c).ty;
+                    for i in 0..np {
+                        if !is_pi(self.tk(p)) {
+                            break;
+                        }
+                        if self.occ_term(self.ta(p), EMPTY, i, &canon)? {
+                            return reject(format!(
+                                "invalid nested inductive datatype: a parameter's type in '{}' mentions the types being declared",
+                                self.env.name_str(self.env.consts.name(c))
+                            ));
+                        }
+                        p = self.tb(p);
+                    }
+                }
             }
             q += 1;
         }
@@ -1400,6 +1420,18 @@ impl Worker {
         // auxiliary types live in the block's universe
         for j in types.len()..ind.types.len() {
             let row = ind.types[j].row;
+            // Lean's add_inductive checks the type of every type of the
+            // enlarged block before the block exists: `J As` with the nested
+            // arguments put into J's index binders and sort must not mention
+            // the block (`Fam T : T → Type` for `Fam (A : Type) : A → Type`),
+            // or Lean meets an unknown constant
+            let (t, e, _) = self.open_params(&ind, j, row)?;
+            if self.occ_term(t, e, 0, &canon)? {
+                return reject(format!(
+                    "invalid nested inductive datatype '{}': the type of its auxiliary type mentions the types being declared",
+                    self.env.name_str(self.env.consts.name(row))
+                ));
+            }
             let mut v = self.open_params_val(&ind, j, row)?;
             for _ in 0..ind.types[j].nidx {
                 let w = self.whnf(v)?;
