@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.7
+
+The first release with outside contributions: thanks to Chris Lundquist
+([@ChrisLundquist](https://github.com/ChrisLundquist)) for PRs #10, #11, #13,
+#14 and #15.
+
+- A memo of inferred term types (#15) and a cache of frequent application
+  nodes: an RH declaration that took 29 s now takes 9 s.
+- Nat multiplication over sparse runs of digits and remainders modulo a
+  shifted run of ones in one pass (#13): the CFSG Nat certificates take
+  8 to 13% fewer cycles.
+- Projections and eliminations appended to a neutral in one lookup (#14).
+- Test gates fail on missing inputs and empty test directories (#11), and
+  the Samply reporter counts all workers (#10).
+- Counter wraps (#20): when a generation, region epoch or used-entry id
+  counter runs out, cached facts are cleared or the plain path is taken,
+  instead of a stale fact being reused. Each needs about 2^32 events.
+- Nat builtins (#21): one of the 14 Nat operations is computed natively
+  only when it is a safe definition of the right type, and `Nat.beq` and
+  `Nat.ble` only over the built-in `Bool`. The README now states that Nat
+  arithmetic is trusted and where this differs from Lean on a file with its
+  own prelude.
+
+| Corpus | Workers | Where | Wall | Cycles | Peak memory |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| RH heq slice | 8 | Apple M2 Max | 29.0 s → 9.0 s | -54% | 3.3 GB → 0.76 GB |
+| FLT | 8 | Apple M2 Max | 117 s → 93 s | -18% | 10.0 GB → 7.5 GB |
+| GRH compact | 8 | Apple M2 Max | -11% | -9.5% | -6% |
+| CFSG Nat certificates | 4 | Apple M2 Max | +1 to -14% | -8 to -13% | about the same |
+| Mathlib | 8 | Apple M2 Max, 4 ABBA pairs | -3.9% | -1.9% | about the same |
+| Mathlib | 1 | Apple M2 Max, 1 pair | +5.3% | +3.9% | about the same |
+
+The whole CFSG export (5437cdc, 39.7 M declarations) is accepted in 1:11:59
+with 64 workers on AWS r7a.16xlarge (0.3.6: 1:12:20), peak RSS 219 GiB.
+Verdicts unchanged on every gate (tests/adv 480 vectors, small tests,
+--only, parity).
+
 ## 0.3.6
 
 The session room follows the L2 cache one core gets: twice the cluster's L2
