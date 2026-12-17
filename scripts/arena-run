@@ -1,22 +1,34 @@
 #!/bin/sh
-# The Lean Kernel Arena entry: packs lean4export's ndjson into Susz with
-# the susz packer, then checks the Susz file with Gruszka
+# The Lean Kernel Arena entry: checks lean4export's ndjson with Gruszka
 # on WORKERS workers (four by default).
 #
 #   scripts/arena-run FILE.ndjson [WORKERS]
 #
-# Exit status: 0 accepted, 1 rejected, 2 declined, as the Arena counts them.
-# The packer's 1 (not a valid export) is a rejection; its 2 (cannot pack: a
-# limit, an unknown record or key) or any other failure, a signal included,
-# is a decline. Otherwise Gruszka's status is passed through, so the
-# wrapper never gives 0 unless Gruszka accepted. SUSZ and GRUSZKA name the
-# binaries; the temporary file goes to TMPDIR (default /tmp) and is removed
-# on exit.
+# A file named *.ndjson goes to Gruszka as it is: Gruszka packs it into
+# Susz itself, with the same packer (the susz crate), into a temporary file
+# it maps and removes at once. That is one process: on the Arena's small
+# tests the shell's own helpers and the separate packer were most of the
+# run (dirname, mktemp, susz, rm: four more programs started).
+#
+# Any other name is packed into Susz with the susz packer first and the
+# Susz file checked. Exit status: 0 accepted, 1 rejected, 2 declined, as
+# the Arena counts them. The packer's 1 (not a valid export) is a
+# rejection; its 2 (cannot pack: a limit, an unknown record or key) or any
+# other failure, a signal included, is a decline. Otherwise Gruszka's
+# status is passed through, so the wrapper never gives 0 unless Gruszka
+# accepted. SUSZ and GRUSZKA name the binaries; the temporary file goes to
+# TMPDIR (default /tmp) and is removed on exit.
 in=${1:?usage: scripts/arena-run FILE.ndjson [WORKERS]}
 workers=${2:-4}
-root=$(cd "$(dirname "$0")/.." && pwd)
-susz=${SUSZ:-$root/.susz/bin/susz}
+case $0 in
+  */*) root=${0%/*}/.. ;;
+  *) root=.. ;;
+esac
 gruszka=${GRUSZKA:-$root/target/release/gruszka}
+case $in in
+  *.ndjson) exec "$gruszka" "$in" "$workers" ;;
+esac
+susz=${SUSZ:-$root/.susz/bin/susz}
 tmp=$(mktemp "${TMPDIR:-/tmp}/gruszka-arena.XXXXXX") || {
   echo "declined: cannot make a temporary file"
   exit 2

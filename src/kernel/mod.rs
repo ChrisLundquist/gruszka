@@ -168,6 +168,42 @@ fn thread_counts() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// Packs the export at `input` into a temporary file and maps it; the file
+/// is removed before this returns (the mapping and the open file keep its
+/// bytes). The file is made in a directory of this call's own (mode 0700,
+/// made here: never one that was there, nor a link), in the system's
+/// temporary directory. None: no such file could be made or mapped, or the
+/// packer failed (the caller packs in memory, and reports the packer's
+/// refusal from there).
+#[cfg(unix)]
+fn pack_mapped(input: &str, opts: &susz::pack::Options) -> Option<(susz::Mapped, std::fs::File)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let dir = (0..8u32).find_map(|k| {
+        let d = base.join(format!("gruszka-{pid}-{t:08x}-{k}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&d).ok().map(|_| d)
+    })?;
+    let out = dir.join("packed.susz");
+    let r = (|| {
+        let out_s = out.to_str()?;
+        susz::pack::pack_file(input, out_s, opts).ok()?;
+        let f = std::fs::File::open(&out).ok()?;
+        // SAFETY: the file is this call's own, in a directory nobody else
+        // can enter, and it is removed below: nothing can change it
+        let m = unsafe { susz::open_mmap(&out) }.ok()?;
+        Some((m, f))
+    })();
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_dir(&dir);
+    r
+}
+#[cfg(not(unix))]
+fn pack_mapped(_input: &str, _opts: &susz::pack::Options) -> Option<(susz::Mapped, std::fs::File)> {
+    None
+}
+
 fn finish(code: i32, msg: &str) -> ! {
     println!("{msg}");
     std::process::exit(code)
@@ -809,15 +845,31 @@ pub fn run() {
     } else {
         None
     };
+    // an ndjson input packed into a file of its own: the file, open
+    let mut packed_file: Option<&'static std::fs::File> = None;
     let bytes: &'static [u8] = if path.ends_with(".ndjson") {
         // milestone 24: packed on as many threads as there are workers
         let opts = susz::pack::Options { threads: workers };
-        match susz::pack::pack_to_vec(path, &opts) {
-            Ok((v, _)) => Box::leak(v.into_boxed_slice()),
-            Err(e) => match e.fault {
-                susz::pack::Fault::Invalid => finish(1, &format!("rejected: not a valid export: {}", e.msg)),
-                susz::pack::Fault::Cannot => finish(2, &format!("declined: cannot pack: {}", e.msg)),
-            },
+        // packed into a temporary file, mapped and removed at once: the
+        // packed bytes are then the file cache's pages, let go like a Susz
+        // file's (`remap`), not this process's memory for the whole run (in
+        // memory they are: Init +37 MB, the file's size). Kompot binds the
+        // bytes packed in memory. Without a temporary file, or when the
+        // packer could not write one, in memory as well.
+        let filed = if TRACING { None } else { pack_mapped(path, &opts) };
+        if let Some((m, f)) = filed {
+            let m: &'static susz::Mapped = Box::leak(Box::new(m));
+            mapped = m.is_mapped();
+            packed_file = Some(Box::leak(Box::new(f)));
+            m
+        } else {
+            match susz::pack::pack_to_vec(path, &opts) {
+                Ok((v, _)) => Box::leak(v.into_boxed_slice()),
+                Err(e) => match e.fault {
+                    susz::pack::Fault::Invalid => finish(1, &format!("rejected: not a valid export: {}", e.msg)),
+                    susz::pack::Fault::Cannot => finish(2, &format!("declined: cannot pack: {}", e.msg)),
+                },
+            }
         }
     } else {
         let m = match susz_pin {
@@ -866,7 +918,7 @@ pub fn run() {
     };
     // the MAIN pages were copied into columns: let them go
     let remap_on = mapped;
-    let pinned_file: Option<&'static std::fs::File> = susz_pin.map(|p| p.file());
+    let pinned_file: Option<&'static std::fs::File> = susz_pin.map(|p| p.file()).or(packed_file);
     if remap_on && !remap(bytes, path, pinned_file) {
         eprintln!("note: could not map the file again");
     }
