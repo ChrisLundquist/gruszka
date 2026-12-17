@@ -274,6 +274,65 @@ impl Worker {
         })
     }
 
+    /// Lean's check_uniform_ind_occs: in constructor type `t` (a term with
+    /// no loose bound variables), every occurrence of a type of the block,
+    /// nested arguments included, is applied to the block's universe levels
+    /// and to its parameters. The parameter arguments of a nested
+    /// occurrence are not in its auxiliary type, so this is where a
+    /// non-uniform one is caught.
+    fn uniform_occs(&mut self, ind: &Ind, t: u32) -> R<()> {
+        let np = ind.np as usize;
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut stack = vec![(t, 0u32)];
+        let mut args = Vec::new();
+        while let Some((t, off)) = stack.pop() {
+            self.tick()?;
+            if !seen.insert((t, off)) {
+                continue;
+            }
+            args.clear();
+            let mut f = t;
+            while self.tk(f) == APP {
+                args.push(self.tb(f));
+                f = self.ta(f);
+            }
+            if self.tk(f) == CONST && ind.canon.contains(&self.env.canon(self.ta(f))) && args.len() <= np {
+                args.reverse();
+                let mut ok = args.len() == np && off as usize >= np && self.ll_get(f) == &ind.lvls[..];
+                for (i, &a) in args.iter().enumerate() {
+                    ok = ok && self.tk(a) == BVAR && self.ta(a) == off - 1 - i as u32;
+                }
+                if !ok {
+                    return reject(format!(
+                        "invalid occurrence of datatype '{}' being declared: it must be applied to the parameters and universe levels of the mutual declaration",
+                        self.env.name_str(self.ta(f))
+                    ));
+                }
+                continue;
+            }
+            // an over-applied occurrence: its parameter application is a
+            // subterm, checked when visited, and its indices are searched
+            match self.tk(t) {
+                APP => {
+                    stack.push((self.ta(t), off));
+                    stack.push((self.tb(t), off));
+                }
+                LET => {
+                    stack.push((self.ta(t), off));
+                    stack.push((self.tb(t), off));
+                    stack.push((self.let_body(t), off + 1));
+                }
+                PROJ => stack.push((self.ta(t), off)),
+                k if is_lam(k) || is_pi(k) => {
+                    stack.push((self.ta(t), off));
+                    stack.push((self.tb(t), off + 1));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn occ_val(&mut self, v: V, set: &[u32]) -> R<bool> {
         if !self.ind_memo.use_memo() {
             return self.occ_val_go(v, set);
@@ -1375,6 +1434,10 @@ impl Worker {
                 ctors: tinfos[j].clone(),
                 aux: false,
             });
+        }
+
+        for &cr in &ctor_order {
+            self.uniform_occs(&ind, self.ci(cr).ty)?;
         }
 
         // ---- constructor types (the block's types visible now)
