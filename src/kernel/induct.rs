@@ -274,6 +274,270 @@ impl Worker {
         })
     }
 
+    /// Lean's check_uniform_ind_occs: in constructor type `t` (a term with
+    /// no loose bound variables), every occurrence of a type of the block,
+    /// nested arguments included, is applied to the block's universe levels
+    /// and to its parameters. The parameter arguments of a nested
+    /// occurrence are not in its auxiliary type, so this is where a
+    /// non-uniform one is caught.
+    fn uniform_occs(&mut self, ind: &Ind, t: u32) -> R<()> {
+        let np = ind.np as usize;
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut stack = vec![(t, 0u32)];
+        let mut args = Vec::new();
+        while let Some((t, off)) = stack.pop() {
+            self.tick()?;
+            if !seen.insert((t, off)) {
+                continue;
+            }
+            args.clear();
+            let mut f = t;
+            while self.tk(f) == APP {
+                args.push(self.tb(f));
+                f = self.ta(f);
+            }
+            if self.tk(f) == CONST && ind.canon.contains(&self.env.canon(self.ta(f))) && args.len() <= np {
+                args.reverse();
+                let mut ok = args.len() == np && off as usize >= np && self.ll_get(f) == &ind.lvls[..];
+                for (i, &a) in args.iter().enumerate() {
+                    ok = ok && self.tk(a) == BVAR && self.ta(a) == off - 1 - i as u32;
+                }
+                if !ok {
+                    return reject(format!(
+                        "invalid occurrence of datatype '{}' being declared: it must be applied to the parameters and universe levels of the mutual declaration",
+                        self.env.name_str(self.ta(f))
+                    ));
+                }
+                continue;
+            }
+            // an over-applied occurrence: its parameter application is a
+            // subterm, checked when visited, and its indices are searched
+            match self.tk(t) {
+                APP => {
+                    stack.push((self.ta(t), off));
+                    stack.push((self.tb(t), off));
+                }
+                LET => {
+                    stack.push((self.ta(t), off));
+                    stack.push((self.tb(t), off));
+                    stack.push((self.let_body(t), off + 1));
+                }
+                PROJ => stack.push((self.ta(t), off)),
+                k if is_lam(k) || is_pi(k) => {
+                    stack.push((self.ta(t), off));
+                    stack.push((self.tb(t), off + 1));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether constructor type `t` (no loose bound variables) names the
+    /// block's constructors or recursors (`refs`), and does so only in the
+    /// parameter arguments of nested occurrences. Lean puts auxiliary types
+    /// in place of those occurrences before it checks the type, and checks
+    /// their arguments once the whole block is declared.
+    fn refs_only_in_nested_args(&mut self, ind: &Ind, refs: &[u32], t: u32) -> R<bool> {
+        let mut found = false;
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut stack = vec![(t, 0u32, false)];
+        while let Some((t, depth, inside)) = stack.pop() {
+            self.tick()?;
+            if !seen.insert((t, depth, inside)) {
+                continue;
+            }
+            match self.tk(t) {
+                CONST => {
+                    if refs.contains(&self.env.canon(self.ta(t))) {
+                        if !inside {
+                            return Ok(false);
+                        }
+                        found = true;
+                    }
+                }
+                APP => {
+                    if !inside {
+                        let mut args = Vec::new();
+                        let mut f = t;
+                        while self.tk(f) == APP {
+                            args.push(self.tb(f));
+                            f = self.ta(f);
+                        }
+                        args.reverse();
+                        if self.tk(f) == CONST {
+                            if let Some((jnp, _)) = self.foreign_ind(ind, self.env.row(self.ta(f))) {
+                                if args.len() >= jnp {
+                                    let mut nested = false;
+                                    for &a in &args[..jnp] {
+                                        if self.occ_term(a, EMPTY, depth, &ind.canon)? {
+                                            nested = true;
+                                        }
+                                    }
+                                    if nested {
+                                        for (i, &a) in args.iter().enumerate() {
+                                            stack.push((a, depth, i < jnp));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    stack.push((self.ta(t), depth, inside));
+                    stack.push((self.tb(t), depth, inside));
+                }
+                LET => {
+                    stack.push((self.ta(t), depth, inside));
+                    stack.push((self.tb(t), depth, inside));
+                    stack.push((self.let_body(t), depth + 1, inside));
+                }
+                PROJ => stack.push((self.ta(t), depth, inside)),
+                k if is_lam(k) || is_pi(k) => {
+                    stack.push((self.ta(t), depth, inside));
+                    stack.push((self.tb(t), depth + 1, inside));
+                }
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// Does `t` (under `env`, `depth` binders deep) mention one of `refs`
+    /// outside the nested occurrences in it? Lean checks an auxiliary
+    /// constructor's type with auxiliary types in place of its nested
+    /// occurrences, before the block's constructors and recursors exist.
+    fn refs_outside_nested(&mut self, ind: &Ind, refs: &[u32], t: u32, env: u32, depth: u32) -> R<bool> {
+        self.tick()?;
+        let mut args = Vec::new();
+        let mut f = t;
+        while self.tk(f) == APP {
+            args.push(self.tb(f));
+            f = self.ta(f);
+        }
+        args.reverse();
+        if !args.is_empty() {
+            let head = match self.tk(f) {
+                CONST => {
+                    let r = self.env.row(self.ta(f));
+                    self.foreign_ind(ind, r).map(|(jnp, _)| (jnp, Vec::new()))
+                }
+                BVAR if self.ta(f) >= depth => {
+                    let v = self.env_get(env, self.ta(f) - depth)?;
+                    match self.val_app_head(v)? {
+                        Some((r, _, hargs)) => self.foreign_ind(ind, r).map(|(jnp, _)| (jnp, hargs)),
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((jnp, hargs)) = head {
+                if hargs.len() + args.len() >= jnp {
+                    let nh = hargs.len().min(jnp);
+                    let mut nested = false;
+                    for &a in &hargs[..nh] {
+                        nested = nested || self.occ_val(a, &ind.canon)?;
+                    }
+                    for &a in &args[..jnp - nh] {
+                        nested = nested || self.occ_term(a, env, depth, &ind.canon)?;
+                    }
+                    if nested {
+                        // replaced by an auxiliary type; its indices stay
+                        for &a in &hargs[nh..] {
+                            if self.refs_outside_nested_val(ind, refs, a)? {
+                                return Ok(true);
+                            }
+                        }
+                        for &a in &args[jnp - nh..] {
+                            if self.refs_outside_nested(ind, refs, a, env, depth)? {
+                                return Ok(true);
+                            }
+                        }
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(match self.tk(t) {
+            BVAR => {
+                let i = self.ta(t);
+                if i >= depth {
+                    let v = self.env_get(env, i - depth)?;
+                    self.refs_outside_nested_val(ind, refs, v)?
+                } else {
+                    false
+                }
+            }
+            CONST => refs.contains(&self.env.canon(self.ta(t))),
+            APP => {
+                self.refs_outside_nested(ind, refs, self.ta(t), env, depth)?
+                    || self.refs_outside_nested(ind, refs, self.tb(t), env, depth)?
+            }
+            LET => {
+                let b = self.let_body(t);
+                self.refs_outside_nested(ind, refs, self.ta(t), env, depth)?
+                    || self.refs_outside_nested(ind, refs, self.tb(t), env, depth)?
+                    || self.refs_outside_nested(ind, refs, b, env, depth + 1)?
+            }
+            PROJ => self.refs_outside_nested(ind, refs, self.ta(t), env, depth)?,
+            k if is_lam(k) || is_pi(k) => {
+                self.refs_outside_nested(ind, refs, self.ta(t), env, depth)?
+                    || self.refs_outside_nested(ind, refs, self.tb(t), env, depth + 1)?
+            }
+            _ => false,
+        })
+    }
+
+    fn refs_outside_nested_val(&mut self, ind: &Ind, refs: &[u32], v: V) -> R<bool> {
+        self.tick()?;
+        match self.val(v) {
+            Val::Thunk { term, env, .. } | Val::Clo { term, env, .. } | Val::CloI { term, env, .. } => {
+                self.refs_outside_nested(ind, refs, term, env, 0)
+            }
+            Val::Neu { head, spine } => {
+                let sp: Vec<u32> = self.spine(spine).iter().copied().collect();
+                match head {
+                    Head::Const(r, _) => {
+                        if sp.iter().all(|&e| e & 0x8000_0000 == 0) {
+                            if let Some((jnp, _)) = self.foreign_ind(ind, r) {
+                                if sp.len() >= jnp {
+                                    let mut nested = false;
+                                    for &a in &sp[..jnp] {
+                                        nested = nested || self.occ_val(a, &ind.canon)?;
+                                    }
+                                    if nested {
+                                        for &a in &sp[jnp..] {
+                                            if self.refs_outside_nested_val(ind, refs, a)? {
+                                                return Ok(true);
+                                            }
+                                        }
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                        if refs.contains(&self.canon_of_row(r)) {
+                            return Ok(true);
+                        }
+                    }
+                    Head::Stuck(x) => {
+                        if self.refs_outside_nested_val(ind, refs, x)? {
+                            return Ok(true);
+                        }
+                    }
+                    Head::FVar(_) => {}
+                }
+                for e in sp {
+                    if e & 0x8000_0000 == 0 && self.refs_outside_nested_val(ind, refs, e)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Val::Sort(_) | Val::Lit(_) => Ok(false),
+        }
+    }
+
     fn occ_val(&mut self, v: V, set: &[u32]) -> R<bool> {
         if !self.ind_memo.use_memo() {
             return self.occ_val_go(v, set);
@@ -1096,6 +1360,52 @@ impl Worker {
                 }
             }
         }
+        // a parameter at the head of an application: Lean sees the
+        // application of what the parameter stands for (`F A` with `F :=
+        // Fam` and `A := T` is `Fam T`)
+        if !args.is_empty() && self.tk(f) == BVAR && self.ta(f) >= depth {
+            let v = self.env_get(env, self.ta(f) - depth)?;
+            if let Some((jrow, jllr, hargs)) = self.val_app_head(v)? {
+                if let Some((jnp, jall)) = self.foreign_ind(ind, jrow) {
+                    if hargs.len() + args.len() >= jnp {
+                        let nh = hargs.len().min(jnp);
+                        let no = jnp - nh;
+                        let mut nested = false;
+                        for &a in &hargs[..nh] {
+                            if self.occ_val(a, &ind.canon)? {
+                                nested = true;
+                            }
+                        }
+                        for &a in &args[..no] {
+                            if self.occ_term(a, env, depth, &ind.canon)? {
+                                nested = true;
+                            }
+                        }
+                        if nested {
+                            for &a in &args[..no] {
+                                for d in 0..depth {
+                                    if self.uses_var(a, d) {
+                                        return reject(format!(
+                                            "invalid nested inductive datatype '{}', nested inductive datatypes parameters cannot contain local variables",
+                                            self.env.name_str(self.env.consts.name(jrow))
+                                        ));
+                                    }
+                                }
+                            }
+                            let mut e = env;
+                            for _ in 0..depth {
+                                e = self.push_env(dummy, e);
+                            }
+                            let mut ds = hargs[..nh].to_vec();
+                            for &a in &args[..no] {
+                                ds.push(self.thunk(a, e, ls)?);
+                            }
+                            return self.nested_found_ds(ind, ds, jllr, jrow, &jall);
+                        }
+                    }
+                }
+            }
+        }
         let k = self.tk(t);
         match k {
             // a parameter of an auxiliary type stands for its argument (Lean
@@ -1105,9 +1415,7 @@ impl Worker {
                 let i = self.ta(t);
                 if i >= depth {
                     let v = self.env_get(env, i - depth)?;
-                    if let Val::Thunk { term, env: e2, ls: l2 } = self.val(v) {
-                        return self.scan_nested(ind, term, e2, l2, 0, dummy);
-                    }
+                    return self.scan_nested_val(ind, v, dummy);
                 }
                 Ok(())
             }
@@ -1127,6 +1435,108 @@ impl Worker {
                 self.scan_nested(ind, self.tb(t), env, ls, depth + 1, dummy)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// An inductive type outside the block, which a nested occurrence can
+    /// name: its number of parameters and its mutual group.
+    fn foreign_ind(&self, ind: &Ind, jrow: u32) -> Option<(usize, Vec<u32>)> {
+        if jrow == NONE || !self.visible(jrow) || ind.canon.contains(&self.canon_of_row(jrow)) {
+            return None;
+        }
+        match &self.ci(jrow).kind {
+            CKind::Induct { nparams, all, .. } => Some((*nparams as usize, all.to_vec())),
+            _ => None,
+        }
+    }
+
+    /// The constant at the head of the application a value stands for, its
+    /// levels and its arguments (a parameter's argument as Lean puts it in,
+    /// syntactically, never evaluated); None when the head is not a
+    /// constant.
+    fn val_app_head(&mut self, v: V) -> R<Option<(u32, u32, Vec<V>)>> {
+        self.tick()?;
+        match self.val(v) {
+            Val::Neu { head: Head::Const(r, l), spine } => {
+                let sp: Vec<u32> = self.spine(spine).iter().copied().collect();
+                if sp.iter().any(|&e| e & 0x8000_0000 != 0) {
+                    return Ok(None);
+                }
+                Ok(Some((r, l, sp)))
+            }
+            Val::Thunk { term, env, ls } => {
+                let mut targs = Vec::new();
+                let mut h = term;
+                while self.tk(h) == APP {
+                    targs.push(self.tb(h));
+                    h = self.ta(h);
+                }
+                targs.reverse();
+                let mut out = match self.tk(h) {
+                    CONST => {
+                        let r = self.env.row(self.ta(h));
+                        if r == NONE {
+                            return Ok(None);
+                        }
+                        (r, self.lsub_ll(h, ls), Vec::new())
+                    }
+                    BVAR => {
+                        let w = self.env_get(env, self.ta(h))?;
+                        match self.val_app_head(w)? {
+                            Some(x) => x,
+                            None => return Ok(None),
+                        }
+                    }
+                    _ => return Ok(None),
+                };
+                for a in targs {
+                    out.2.push(self.thunk(a, env, ls)?);
+                }
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `scan_nested` on a value a parameter of an auxiliary type stands for
+    /// (Lean scans the constructor types with the nested arguments put in):
+    /// a closure is scanned as its term, a Pi argument included, and an
+    /// applied constant as the application it is.
+    fn scan_nested_val(&mut self, ind: &mut Ind, v: V, dummy: V) -> R<()> {
+        self.tick()?;
+        match self.val(v) {
+            Val::Thunk { term, env, ls } | Val::Clo { term, env, ls } | Val::CloI { term, env, ls } => {
+                self.scan_nested(ind, term, env, ls, 0, dummy)
+            }
+            Val::Neu { head, spine } => {
+                let sp: Vec<u32> = self.spine(spine).iter().copied().collect();
+                let plain = sp.iter().all(|&e| e & 0x8000_0000 == 0);
+                if let Head::Const(r, l) = head {
+                    if let (true, Some((jnp, jall))) = (plain, self.foreign_ind(ind, r)) {
+                        if sp.len() >= jnp {
+                            let mut nested = false;
+                            for &a in &sp[..jnp] {
+                                if self.occ_val(a, &ind.canon)? {
+                                    nested = true;
+                                }
+                            }
+                            if nested {
+                                return self.nested_found_ds(ind, sp[..jnp].to_vec(), l, r, &jall);
+                            }
+                        }
+                    }
+                }
+                if let Head::Stuck(x) = head {
+                    self.scan_nested_val(ind, x, dummy)?;
+                }
+                for e in sp {
+                    if e & 0x8000_0000 == 0 {
+                        self.scan_nested_val(ind, e, dummy)?;
+                    }
+                }
+                Ok(())
+            }
+            Val::Sort(_) | Val::Lit(_) => Ok(()),
         }
     }
 
@@ -1162,6 +1572,13 @@ impl Worker {
             ds.push(self.thunk(a, e, ls)?);
         }
         let jllr = self.lsub_ll(f, ls);
+        self.nested_found_ds(ind, ds, jllr, jrow, jall)
+    }
+
+    /// An occurrence of inductive type `jrow` (levels `jllr`) at parameter
+    /// arguments `ds`: its auxiliary types, unless an equal occurrence has
+    /// them already.
+    fn nested_found_ds(&mut self, ind: &mut Ind, ds: Vec<V>, jllr: u32, jrow: u32, jall: &[u32]) -> R<()> {
         // an equal occurrence already has its auxiliary type
         for j in 0..ind.types.len() {
             let ti = &ind.types[j];
@@ -1377,10 +1794,34 @@ impl Worker {
             });
         }
 
+        for &cr in &ctor_order {
+            self.uniform_occs(&ind, self.ci(cr).ty)?;
+        }
+
         // ---- constructor types (the block's types visible now)
+        // A constructor naming the block's constructors or recursors only
+        // in nested arguments (`Phantom T T.base`) is checked with them
+        // declared: Lean checks it with auxiliary types in place of those
+        // occurrences, and the arguments once the block exists.
+        let refs: Vec<u32> = ctors.iter().chain(recs.iter()).map(|&r| self.canon_of_row(r)).collect();
+        let mut late: Vec<u32> = Vec::new();
         self.self_vis = 1;
         for &cr in &ctor_order {
-            self.check_type(self.ci(cr).ty)?;
+            let ty = self.ci(cr).ty;
+            if self.refs_only_in_nested_args(&ind, &refs, ty)? {
+                late.push(cr);
+                self.self_vis = 3;
+                let r = self.check_type(ty);
+                self.self_vis = 1;
+                r?;
+            } else {
+                self.check_type(ty)?;
+            }
+        }
+        // what remains reads them in the nested arguments too; where Lean
+        // has no such constants yet, refs_outside_nested rejects
+        if !late.is_empty() {
+            self.self_vis = 3;
         }
 
         // ---- nested occurrences: auxiliary types, until none is new
@@ -1388,8 +1829,28 @@ impl Worker {
         let mut q = 0;
         while q < ind.types.len() {
             for c in ind.types[q].ctors.clone() {
+                let n0 = ind.types.len();
                 let (t, e, ls) = self.open_params(&ind, q, c)?;
                 self.scan_nested(&mut ind, t, e, ls, 0, dummy)?;
+                // Lean binds an auxiliary type's parameters with the binder
+                // types of the constructor where it was made (lctx.mk_pi(As,
+                // ..)); an auxiliary type made from an auxiliary constructor
+                // has the ones of the constructor that made that one
+                if ind.types.len() > n0 && !ind.types[q].aux {
+                    let mut p = self.ci(c).ty;
+                    for i in 0..np {
+                        if !is_pi(self.tk(p)) {
+                            break;
+                        }
+                        if self.occ_term(self.ta(p), EMPTY, i, &canon)? {
+                            return reject(format!(
+                                "invalid nested inductive datatype: a parameter's type in '{}' mentions the types being declared",
+                                self.env.name_str(self.env.consts.name(c))
+                            ));
+                        }
+                        p = self.tb(p);
+                    }
+                }
             }
             q += 1;
         }
@@ -1400,6 +1861,35 @@ impl Worker {
         // auxiliary types live in the block's universe
         for j in types.len()..ind.types.len() {
             let row = ind.types[j].row;
+            // Lean's add_inductive checks the type of every type of the
+            // enlarged block before the block exists: `J As` with the nested
+            // arguments put into J's index binders and sort must not mention
+            // the block (`Fam T : T → Type` for `Fam (A : Type) : A → Type`),
+            // or Lean meets an unknown constant
+            let (t, e, _) = self.open_params(&ind, j, row)?;
+            if self.occ_term(t, e, 0, &canon)? {
+                return reject(format!(
+                    "invalid nested inductive datatype '{}': the type of its auxiliary type mentions the types being declared",
+                    self.env.name_str(self.env.consts.name(row))
+                ));
+            }
+            // its constructors and recursors are not declared there either
+            // (with no occurrence of the block, nothing is nested)
+            if self.refs_outside_nested(&ind, &refs, t, e, 0)? {
+                return reject(format!(
+                    "invalid nested inductive datatype '{}': the type of its auxiliary type names a constructor or recursor being declared",
+                    self.env.name_str(self.env.consts.name(row))
+                ));
+            }
+            for c in ind.types[j].ctors.clone() {
+                let (t, e, _) = self.open_params(&ind, j, c)?;
+                if self.refs_outside_nested(&ind, &refs, t, e, 0)? {
+                    return reject(format!(
+                        "invalid nested inductive datatype: auxiliary constructor '{}' names a constructor or recursor being declared",
+                        self.env.name_str(self.env.consts.name(c))
+                    ));
+                }
+            }
             let mut v = self.open_params_val(&ind, j, row)?;
             for _ in 0..ind.types[j].nidx {
                 let w = self.whnf(v)?;
