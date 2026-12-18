@@ -9693,7 +9693,9 @@ impl Worker {
     ///   origin and current form, then a common head by its arguments
     ///   under a small allowance, doubled each time it runs out; a closed
     ///   Nat operation over operands not yet literals waits while the
-    ///   other side steps; `equal` or out (a side stuck, or both waiting);
+    ///   other side steps. If both wait, M can compare the one
+    ///   undecided pair of arguments or step by the definition of the
+    ///   operation. Only a meeting establishes equality.
     /// - N (computation): R's pair, when one side is data and the other a
     ///   closed computation, by the ground machine (once the declaration
     ///   is heavy, or in the gate mode), its fuel the round's budget (in a
