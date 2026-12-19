@@ -1,0 +1,15 @@
+# Checking a lambda against a function type
+
+Each `good_expected_*.ndjson` and `bad_expected_*.ndjson` pair consists of small, synthetic lean4export records. The last declaration is `probe`. The good version must pass and the bad version must be rejected at `probe`. The declarations use independent types `B` and `T`.
+
+| Pair | What the bad version changes |
+| --- | --- |
+| `same_id_context` | The actual and expected domains both name variable zero. One refers to a local type, the other to the earlier argument `B`. |
+| `same_id_universe` | The same domain term uses a different universe substitution on each side. |
+| `erased_domain` | A beta redex in the domain discards an ill-typed argument. |
+| `erased_level` | An alias ignores a universe argument that refers to an undeclared level. |
+| `shadow` | Two local variables have the same type. A dependent result uses the wrong one. |
+| `cache_expected` | The same lambda occurs twice, with a different required domain the second time. |
+| `lambda_head` | The function being applied is itself a lambda. Its inferred function type requires a different domain for the argument. |
+| `dependent_codomain` | The result type depends on a different value from the one passed to the outer function. |
+| `type_alias` | The domain alias unfolds to `B` when `T` is required. The good version unfolds to `T`. |
