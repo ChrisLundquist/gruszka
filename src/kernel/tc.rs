@@ -794,7 +794,7 @@ pub const P_INTERN_CALLS: usize = P_BASE + 51;
 pub const P_NAMES_LIST: [&str; 52] = [
     "vmap", "env_map", "infer_cache", "infer_u", "uenv_map", "cll_memo", "lsub_memo", "ll_map", "ls_map", "ll_term_map",
     "eq_cache", "fail_cache", "same_no", "term_memo", "unfold_memo", "lam_var", "var_slots", "shash_memo", "proj_map", "nat_map",
-    "uses0_memo", "uses_main", "lp_ok", "prop_pos", "canon_memo", "eqp", "block_roots", "prop_ind", "cases", "matchers",
+    "uses0_memo", "uses_main", "lp_ok", "prop_pos", "-", "eqp", "block_roots", "prop_ind", "cases", "matchers",
     "lp_list_map", "-", "-", "-", "-", "-", "-", "-", "-", "-",
     "spines(neu)", "frames", "pdm(direct)", "cdm(direct)", "udm(direct)", "ktab(direct)", "stab(direct)", "VALUES MADE", "levels", "names",
     "spines grow (moved)", "intern calls",
@@ -1424,9 +1424,14 @@ pub struct Worker {
     /// SK_P1 (proposal 1, canonical first-order thunks): 0 off, 1 constant
     /// applications whose arguments are all atomic, 2 any arguments within
     /// SK_P1_CAP nodes; SK_P1_CLOSED=1 also for closed terms
-    canon_memo: CMap<(u32, u32, u32), V, 24>,
     /// direct-mapped canonical-application memo: (term, env, ls, generation, value)
     cdm: Vec<[u32; 5]>,
+    /// results `cdm` lost to another term in this declaration; once they are
+    /// as many as it has slots, `canon_own` keeps every result too (cleared
+    /// with the count, and when `cgen` moves from `canon_gen`)
+    canon_lost: u32,
+    canon_gen: u32,
+    canon_own: FxHashMap<(u32, u32, u32), V>,
     /// slot masks of the direct-mapped tables, sized per session (`dm_shift`)
     dmm: DmMasks,
     /// Inference front: (term, environment, levels, generation, type,
@@ -1460,8 +1465,6 @@ pub struct Worker {
     tdm: Vec<[u32; 8]>,
     /// on for the declaration (not in inductive groups or the quotient)
     p1_active: bool,
-    p1_left: u32,
-    p1_nest: u32,
     p2_on: bool,
     p2_unfolds0: u64,
     nm: names::Names,
@@ -1769,7 +1772,6 @@ struct Stash {
     /// contents are one value: shared thunks and memos, one copy kept)
     big_map: CMap<u64, V, 19>,
     prop_ind: CMap<u32, bool, 27>,
-    canon_memo: CMap<(u32, u32, u32), V, 24>,
     stab: Vec<u64>,
     ctab: Vec<u64>,
     wlit_bytes: usize,
@@ -1778,7 +1780,7 @@ struct Stash {
 
 macro_rules! sess_tables {
     ($m:ident) => {
-        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, senv, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, canon_memo, stab, ctab, wlit_bytes, uenv_next)
+        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, senv, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, stab, ctab, wlit_bytes, uenv_next)
     };
 }
 
@@ -1900,8 +1902,10 @@ impl Worker {
             same_fuel: 4096,
 
             shash_memo: Default::default(),
-            canon_memo: Default::default(),
             cdm: vec![[0; 5]; 1usize << (CDM_BITS as i32 + DM_MAX)],
+            canon_lost: 0,
+            canon_gen: 0,
+            canon_own: Default::default(),
             dmm: DmMasks::for_shift(dm_shift(shared.active.load(Ordering::Relaxed))),
             ifr: vec![[0; 6]; 1usize << (IFR_BITS as i32 + DM_MAX)],
             shr: vec![[0; 8]; if sh_budget() != 0 { 1usize << (SHR_BITS as i32 + DM_MAX) } else { 1 }],
@@ -1917,8 +1921,6 @@ impl Worker {
             proj_seen: FxHashSet::default(),
             tdm: vec![[0; 8]; (dm_bits(2) + 1) << DM_MAX],
             p1_active: false,
-            p1_left: 0,
-            p1_nest: 0,
             p2_on: false,
             p2_unfolds0: 0,
             nm: names::Names::default(),
@@ -2135,7 +2137,6 @@ impl Worker {
             + mb(&self.nat_map)
             + mb(&self.big_map)
             + mb(&self.prop_ind)
-            + mb(&self.canon_memo)
             + sb(&self.fused)
     }
 
@@ -2169,7 +2170,7 @@ impl Worker {
                     + h(&o.lam_var) + h(&o.var_slots) + h(&o.shash_memo) + h(&o.term_memo) + h(&o.infer_cache)
                     + h(&o.infer_u) + h(&o.unfold_memo) + h(&o.uenv_map) + h(&o.eq_cache)
                     + h(&o.uses0_memo) + h(&o.block_roots) + h(&o.vmap) + h(&o.env_map) + h(&o.proj_map)
-                    + h(&o.nat_map) + h(&o.big_map) + h(&o.prop_ind) + h(&o.canon_memo)
+                    + h(&o.nat_map) + h(&o.big_map) + h(&o.prop_ind)
             }};
         }
         let sess = sess!(self) + h(&self.wide_blk) + v(&self.undo) + v(&self.argstack);
@@ -2358,7 +2359,6 @@ impl Worker {
         clear_map!(self.nat_map);
         clear_map!(self.big_map);
         clear_map!(self.prop_ind);
-        clear_map!(self.canon_memo);
         clear_map!(self.wide_blk);
     }
 
@@ -2516,7 +2516,10 @@ impl Worker {
         self.known_miss0 = self.stats.known_miss;
         self.walk_wasted = 0;
         self.p1_active = false;
-        self.p1_nest = 0;
+        if self.canon_lost != 0 {
+            self.canon_lost = 0;
+            clear_map!(self.canon_own);
+        }
         if self.p2_on {
         }
         if self.nm.dirty {
@@ -2564,6 +2567,8 @@ impl Worker {
         self.ld_level = 0;
         self.rr_level = u32::MAX;
         self.ground_busy = false;
+        self.canon_lost = 0;
+        self.canon_own = Default::default();
         // milestone 28: an inductive block's memo names its scratch ids
         self.ind_memo = Default::default();
         self.set_alarm();
@@ -4391,16 +4396,6 @@ impl Worker {
                     if let Some(v) = self.canon_app(t, env, ls, cdm_slot)? {
                         return Ok(v);
                     }
-                } else if self.p1_active && self.tk(t) == APP {
-                    if self.p1_nest == 0 {
-                        self.p1_left = 16;
-                    }
-                    self.p1_nest += 1;
-                    let r = self.thunk_canon(t, env, ls);
-                    self.p1_nest -= 1;
-                    if let Some(v) = r? {
-                        return Ok(v);
-                    }
                 }
                 let env = self.prune(t, env);
                 #[cfg(feature = "cnt")]
@@ -4476,11 +4471,45 @@ impl Worker {
                 }
             }
         }
+        // `cdm` has one slot per key: two subterms of one shared term that
+        // meet in a slot evict each other, and every level above them makes
+        // both again, twice the work per level and no tick (GRH's
+        // riemannZeta_six_eq: 2 minutes instead of 40 ms, when the tables
+        // were small and the slots fell so). Once a declaration has lost as
+        // many results as there are slots, every result is kept beside it.
+        if self.canon_lost > self.dmm.cdm as u32 && let Some(v) = self.canon_kept(t, env, ls) {
+            return Ok(Some(v));
+        }
         let Some(v) = self.neutral_app::<true>(t, env, ls)? else {
             return Ok(None);
         };
-        self.cdm[slot] = [t, env, ls, self.cgen, v];
+        let e = &mut self.cdm[slot];
+        if e[3] == self.cgen && e[0] != t {
+            self.canon_lost = self.canon_lost.saturating_add(1);
+        }
+        *e = [t, env, ls, self.cgen, v];
+        if self.canon_lost > self.dmm.cdm as u32 {
+            self.canon_keep(t, env, ls, v);
+        }
         Ok(Some(v))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn canon_kept(&mut self, t: u32, env: u32, ls: u32) -> Option<V> {
+        if self.canon_gen != self.cgen {
+            clear_map!(self.canon_own);
+            self.canon_gen = self.cgen;
+        }
+        self.canon_own.get(&(t, env, ls)).copied()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn canon_keep(&mut self, t: u32, env: u32, ls: u32, v: V) {
+        if self.canon_gen == self.cgen {
+            self.canon_own.insert((t, env, ls), v);
+        }
     }
 
     /// The spine of a visible constant or an already neutral variable
@@ -4587,84 +4616,6 @@ impl Worker {
             *arg = av;
         }
         let v = self.neu(head, sp0, xs)?;
-        Ok(Some(v))
-    }
-
-    /// Proposal 1: an application of a constant made the neutral value it
-    /// evaluates to (no reduction: eval of such a term is exactly this), its
-    /// arguments thunked in turn, so the same substituted term under two
-    /// environments is one value. Declines to (the lazy thunk is made) when
-    /// a constant is unknown or not visible yet, or a variable is loose, so
-    /// no error happens earlier than it would.
-    fn thunk_canon(&mut self, t: u32, env: u32, ls: u32) -> R<Option<V>> {
-        if self.p1_left == 0 || self.trng(t) == 0 {
-            return Ok(None);
-        }
-        let mut f = t;
-        while self.tk(f) == APP {
-            let a = self.tb(f);
-            match self.tk(a) {
-                BVAR => {
-                    if self.env_get(env, self.ta(a)).is_err() {
-                        return Ok(None);
-                    }
-                }
-                CONST => {
-                    let r = self.row_of(self.ta(a));
-                    if r == NONE || !self.visible(r) {
-                        return Ok(None);
-                    }
-                }
-                SORT | NAT | STR => {}
-                _ => {}
-            }
-            f = self.ta(f);
-        }
-        let mkey = (t, if self.trng(t) == 0 { EMPTY } else { env }, ls);
-        if let Some(&v) = self.canon_memo.get(&mkey) {
-            return Ok(Some(v));
-        }
-        let (head, sp0) = match self.tk(f) {
-            CONST => {
-                let row = self.row_of(self.ta(f));
-                if row == NONE || !self.visible(row) {
-                    return Ok(None);
-                }
-                (Head::Const(row, self.const_ll(f, ls)), EMPTY)
-            }
-            BVAR => {
-                let Ok(x) = self.env_get(env, self.ta(f)) else { return Ok(None) };
-                match self.val(x) {
-                    Val::Neu { head, spine } => (head, spine),
-                    _ => return Ok(None),
-                }
-            }
-            _ => return Ok(None),
-        };
-        self.p1_left -= 1;
-        let base = self.argstack.len();
-        let mut g = t;
-        while self.tk(g) == APP {
-            self.argstack.push(self.tb(g));
-            g = self.ta(g);
-        }
-        let n = self.argstack.len() - base;
-        let mut xs = ArgVec::new();
-        for j in (0..n).rev() {
-            let a = self.argstack[base + j];
-            let av = match self.thunk(a, env, ls) {
-                Ok(x) => x,
-                Err(e) => {
-                    self.argstack.truncate(base);
-                    return Err(e);
-                }
-            };
-            xs.push(av);
-        }
-        self.argstack.truncate(base);
-        let v = self.neu(head, sp0, &xs)?;
-        self.canon_memo.insert(mkey, v);
-        self.ulog(Undo::Canon(mkey));
         Ok(Some(v))
     }
 
