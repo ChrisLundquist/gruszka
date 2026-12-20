@@ -1627,14 +1627,105 @@ pub enum LoadError {
     IndexInvalid(String),
 }
 
+/// INDEX order lets adjacent matches share the same prefix. A key can
+/// be checked in file order because each link goes straight to a fragment
+/// contributing at least one byte, even for identical prefix lengths.
+#[derive(Default)]
+pub struct MarkKeys {
+    bytes: Vec<u8>,
+    parts: Vec<KeyPart>,
+    previous: Option<Vec<u8>>,
+}
+
+struct KeyPart {
+    parent: usize,
+    shared: usize,
+    suffix: std::ops::Range<usize>,
+}
+
+impl MarkKeys {
+    pub fn new(compress: bool) -> Self {
+        Self { previous: compress.then(Vec::new), ..Self::default() }
+    }
+
+    pub fn push(&mut self, key: &[u8]) -> usize {
+        let id = self.parts.len();
+        let mut parent = id;
+        let mut shared = 0;
+        if let Some(last) = &mut self.previous {
+            // Consecutive names often share a long namespace. Verify
+            // the previous prefix in one slice comparison, then extend
+            // it byte by byte. A shorter or different prefix starts over.
+            let hint = self.parts.last().map_or(0, |p| p.shared);
+            let start = if key.starts_with(&last[..hint]) { hint } else { 0 };
+            shared = start + last[start..].iter().zip(&key[start..]).take_while(|(a, b)| a == b).count();
+            last.truncate(shared);
+            last.extend_from_slice(&key[shared..]);
+            if shared > 0 {
+                parent -= 1;
+                while self.parts[parent].shared >= shared {
+                    parent = self.parts[parent].parent;
+                }
+            }
+        }
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(&key[shared..]);
+        self.parts.push(KeyPart { parent, shared, suffix: start..self.bytes.len() });
+        id
+    }
+
+    pub fn get<'a>(&'a self, id: usize, buf: &'a mut Vec<u8>) -> &'a [u8] {
+        let mut part = &self.parts[id];
+        if part.shared == 0 {
+            return &self.bytes[part.suffix.clone()];
+        }
+        let mut end = part.shared + part.suffix.len();
+        buf.resize(end, 0);
+        loop {
+            let n = end - part.shared;
+            buf[part.shared..end].copy_from_slice(&self.bytes[part.suffix.start..][..n]);
+            if part.shared == 0 {
+                return buf;
+            }
+            end = part.shared;
+            part = &self.parts[part.parent];
+        }
+    }
+}
+
+#[test]
+fn matched_keys_can_be_read_in_declaration_order() {
+    let mut keys = MarkKeys::new(true);
+    let mut expected: Vec<Vec<u8>> = (1..=128).map(|n| vec![1; n]).collect();
+    let mut prefix = vec![1; 63];
+    prefix.push(2);
+    for n in 0..=255 {
+        let mut key = prefix.clone();
+        key.push(n);
+        expected.push(key);
+    }
+    // A shorter key and a new prefix must not inherit any suffix.
+    expected.push(vec![1, 2]);
+    expected.push(vec![2]);
+    for (i, k) in expected.iter().enumerate() {
+        assert_eq!(keys.push(k), i);
+    }
+    assert_eq!(keys.bytes.len(), 128 + 1 + 256 + 1 + 1);
+    let mut buf = Vec::new();
+    for i in (0..expected.len()).rev() {
+        assert_eq!(keys.get(i, &mut buf), expected[i]);
+    }
+}
+
 /// Milestone 26: what a subset check (`--only`) reads of MAIN, and what
 /// INDEX said of each target, to be held to its record as MAIN is read.
 pub struct Part {
     /// Declarations read: MAIN stops after declaration `up_to - 1`.
     pub up_to: u32,
-    /// Per target declaration: its INDEX entry and the keys asked for that
-    /// INDEX says it declares.
-    pub marks: FxHashMap<u32, (susz::index::Entry, Vec<Vec<u8>>)>,
+    /// One mark per matched name, ordered by declaration id. The third
+    /// field identifies the encoded name in `keys`.
+    pub marks: Vec<(u32, susz::index::Entry, usize)>,
+    pub keys: MarkKeys,
     /// Where INDEX starts (absolute), for messages.
     pub index_at: u64,
 }
@@ -1642,10 +1733,10 @@ pub struct Part {
 /// What INDEX says of declaration `n` that its record does not (Pestka's
 /// `markWrong`, same wording): the offset from the start of MAIN, the kind,
 /// the proof block (offset from the start of PROOFS and length), then the
-/// names asked for, each of which must be declared by this record.
+/// requested name, which must be declared by this record.
 fn mark_wrong(
     e: &susz::index::Entry,
-    keys: &[Vec<u8>],
+    key: &[u8],
     n: u32,
     off: u64,
     d: &Decl<'_>,
@@ -1669,13 +1760,10 @@ fn mark_wrong(
             ));
         }
     }
-    for k in keys {
-        match st.canon.find_key(bytes, k) {
-            Some(c) if st.canon_decl.get(c as usize) == Some(&n) => {}
-            _ => return Some(format!("a name INDEX gives declaration {n} is not declared by it")),
-        }
+    match st.canon.find_key(bytes, key) {
+        Some(c) if st.canon_decl.get(c as usize) == Some(&n) => None,
+        _ => Some(format!("a name INDEX gives declaration {n} is not declared by it")),
     }
-    None
 }
 
 /// Loads the file; with `part` (milestone 26) MAIN is read only up to the
@@ -1714,6 +1802,8 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             let mut m = file.main();
             let start = m.start();
             let proofs = file.section(susz::format::SEC_PROOFS).map_or(0, |s| s.offset);
+            let mut marks = p.marks.iter().peekable();
+            let mut buf = Vec::new();
             let mut read = 0u32;
             while read < p.up_to {
                 let ev = match m.next() {
@@ -1732,8 +1822,9 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
                     Event::Expr { id, expr } => ld.expr(*id, expr),
                     Event::Frontier { .. } => Ok(()),
                     Event::Decl { index, offset, decl } => {
-                        if let Some((e, keys)) = p.marks.get(index) {
-                            if let Some(w) = mark_wrong(e, keys, *index, offset - start, decl, proofs, m.state(), bytes) {
+                        while let Some((_, e, id)) = marks.next_if(|m| m.0 == *index) {
+                            let key = p.keys.get(*id, &mut buf);
+                            if let Some(w) = mark_wrong(e, key, *index, offset - start, decl, proofs, m.state(), bytes) {
                                 return Err(LoadError::IndexInvalid(format!("INDEX @ {}: {w}", p.index_at)));
                             }
                         }

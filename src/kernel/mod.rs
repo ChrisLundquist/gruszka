@@ -367,7 +367,14 @@ fn plan_index(ix: &susz::index::Index<'_>, at: u64, names: &[String]) -> Result<
         })
         .collect();
     let mut hit = vec![false; asks.len()];
-    let mut by_decl: rustc_hash::FxHashMap<u32, Vec<Vec<u8>>> = Default::default();
+    // Append each matching key once in INDEX order. A declaration
+    // may have several names, each of which must agree with MAIN.
+    let mut marks = Vec::new();
+    // When INDEX had to cap expansion, keep the matches front-coded too.
+    let mut keys = env::MarkKeys::new(!ix.expanded());
+    let mut mark = |d: u32, key: &[u8]| {
+        marks.push((d, ix.entries[d as usize], keys.push(key)));
+    };
     // Compare encoded keys throughout. At equal keys the exact requests
     // come first, since "A.*" must not match A itself.
     let mut sorted: Vec<_> = asks.iter().enumerate().map(|(j, a)| (a.1.as_slice(), a.2, j)).collect();
@@ -379,7 +386,7 @@ fn plan_index(ix: &susz::index::Index<'_>, at: u64, names: &[String]) -> Result<
                 for &(_, _, j) in group {
                     hit[j] = true;
                 }
-                by_decl.entry(d).or_default().push(key.to_vec());
+                mark(d, key);
             }
         }
     } else {
@@ -406,7 +413,7 @@ fn plan_index(ix: &susz::index::Index<'_>, at: u64, names: &[String]) -> Result<
                 any = true;
             }
             if any {
-                by_decl.entry(d).or_default().push(k.to_vec());
+                mark(d, k);
             }
             if active.is_none() && pending.peek().is_none() { Err(()) } else { Ok(()) }
         });
@@ -415,11 +422,13 @@ fn plan_index(ix: &susz::index::Index<'_>, at: u64, names: &[String]) -> Result<
     if !miss.is_empty() {
         return Err((2, format!("declined: not found: {}: the file's INDEX declares no such name", miss.join(", "))));
     }
-    let mut targets: Vec<u32> = by_decl.keys().copied().collect();
-    targets.sort_unstable();
+    // MAIN visits declarations in file order. Use the key id to
+    // retain INDEX order among the names of an inductive block.
+    marks.sort_unstable_by_key(|(d, _, k)| (*d, *k));
+    let mut targets: Vec<_> = marks.iter().map(|m| m.0).collect();
+    targets.dedup();
     let up_to = targets.last().map_or(0, |&t| t + 1);
-    let marks = by_decl.into_iter().map(|(d, keys)| (d, (ix.entries[d as usize], keys))).collect();
-    Ok((env::Part { up_to, marks, index_at: at }, targets))
+    Ok((env::Part { up_to, marks, keys, index_at: at }, targets))
 }
 
 #[test]
@@ -435,22 +444,49 @@ fn subset_targets_follow_encoded_order_and_keep_missing_names_in_request_order()
         let (part, targets) = plan(&["last", "badDep", "good", "A", "good", "last"]).unwrap();
         assert_eq!(targets, [0, 2, 3, 6]);
         assert_eq!(part.up_to, 7);
-        for (d, name) in [(0, "A"), (2, "good"), (3, "badDep"), (6, "last")] {
-            let (entry, keys) = &part.marks[&d];
-            assert_eq!(*entry, ix.entries[d as usize]);
-            assert_eq!(keys, &[susz::index::key_of_dotted(name)]);
+        assert_eq!(part.marks.len(), targets.len());
+        for (i, name) in ["A", "good", "badDep", "last"].iter().enumerate() {
+            let (d, entry, key) = &part.marks[i];
+            assert_eq!(*d, targets[i]);
+            assert_eq!(*entry, ix.entries[*d as usize]);
+            assert_eq!(part.keys.get(*key, &mut Vec::new()), susz::index::key_of_dotted(name));
         }
         let err = plan(&["zoo", "last", "zero", "A", "zoo", "missing"]).err().unwrap();
         assert_eq!(err, (2, "declined: not found: zoo, zero, zoo, missing: the file's INDEX declares no such name".into()));
         let (part, targets) = plan(&["good.*", "good", "good.*", "good.twice"]).unwrap();
         assert_eq!(targets, [2, 7]);
-        assert_eq!(part.marks[&7].1, [susz::index::key_of_dotted("good.twice")]);
+        assert_eq!(part.marks.len(), 2);
+        assert_eq!(part.keys.get(part.marks[1].2, &mut Vec::new()), susz::index::key_of_dotted("good.twice"));
         assert_eq!(plan(&["good.*"]).unwrap().1, [7]);
         // The outer prefix finds good.twice, but the nested wildcard
         // has no descendants. Neither the exact name nor the first
         // unrelated key after the interval may mark that wildcard.
         let err = plan(&["good.twice.*", "good.*", "good.twice", "A.*"]).err().unwrap();
         assert_eq!(err, (2, "declined: not found: good.twice.*, A.*: the file's INDEX declares no such name".into()));
+    }
+}
+
+#[test]
+fn subset_marks_every_matched_name_of_one_inductive_block_once() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_renov_014_SBool.ndjson");
+    let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
+    let file = susz::read::File::open(&bytes).unwrap();
+    let names = ["SBool", "SBool.f", "SBool.t", "SBool.rec"];
+    let keys = names.map(susz::index::key_of_dotted);
+    for cap in [0, u64::MAX] {
+        let ix = susz::index::parse_capped(&file, cap).unwrap();
+        // The type, both constructors and the recursor name a single
+        // declaration. Exercise binary search and the mixed prefix scan.
+        for requests in [names, ["SBool.*", "SBool", "SBool.f", "SBool.*"]] {
+            let (part, targets) = plan_index(&ix, 0, &requests.map(String::from)).unwrap();
+            assert_eq!(targets, [0]);
+            assert_eq!(part.marks.len(), keys.len());
+            for ((d, entry, id), key) in part.marks.iter().zip(&keys) {
+                assert_eq!(*d, 0);
+                assert_eq!(*entry, ix.entries[0]);
+                assert_eq!(part.keys.get(*id, &mut Vec::new()), key);
+            }
+        }
     }
 }
 
@@ -983,6 +1019,9 @@ pub fn run() {
         Err(env::LoadError::Decline(m)) => finish(2, &format!("declined: {m}")),
         Err(env::LoadError::IndexInvalid(m)) => finish(2, &format!("index invalid: {m}")),
     };
+    // MAIN has now verified the marks. Only the declaration ids are
+    // needed for scheduling, Kompot and the subset verdict.
+    let only_targets = part.map(|(_, targets)| targets);
     let env: &'static env::Env<'static> = Box::leak(Box::new(env));
     // milestone 18: block arenas after MAIN in the term range, two per worker
     // (milestone 35: and the two overflow arenas before them; fewer workers
@@ -1030,7 +1069,7 @@ pub fn run() {
     };
     let trap_k: Option<(u32, Vec<u64>)> = kompot_trap.as_ref().map(|f| {
         let k = read_bound(f);
-        let t = part.as_ref().unwrap().1[0];
+        let t = only_targets.as_ref().unwrap()[0];
         let tr = &k.traces[t as usize];
         let o = k.outcomes[t as usize];
         eprintln!(
@@ -1133,10 +1172,10 @@ pub fn run() {
     // skipped. Universe parameters must still be distinct; names are new
     // by the reader.
     let mut unchecked = 0usize;
-    let order: Vec<u32> = match &part {
+    let order: Vec<u32> = match &only_targets {
         None if by_namespace => ns_order_fast(env, 0..nd as u32),
         None => (0..nd as u32).collect(),
-        Some((_, targets)) => {
+        Some(targets) => {
             println!("subset: {} declarations asked for; the first {nd} declarations of the file read", targets.len());
             for &t in targets {
                 let c = &env.consts.untraced(env.decl_rows[t as usize].0);
@@ -1646,7 +1685,7 @@ pub fn run() {
         }
     }
     // milestone 26: a subset check never says accepted
-    if let (Some(names), Some((_, targets))) = (&only_names, &part) {
+    if let (Some(names), Some(targets)) = (&only_names, &only_targets) {
         let n = targets.len();
         let many = if n == 1 { String::new() } else { format!("{n} declarations; ") };
         finish(0, &format!("checked: {} ({many}subset; {unchecked} earlier declarations admitted unchecked)", names.join(",")));

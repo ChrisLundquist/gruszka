@@ -1337,11 +1337,21 @@ treated as hostile.
 
 `--only NAMES` (milestone 26) follows Pestka's subset check (Pestka's
 `docs/susz.md`, decision `SubsetAdmitsUnchecked`) and produces the same
-output. `main.rs` decodes all of INDEX with the susz crate's checked reader
-(`susz::index::parse`), scans the name table once for the requested keys
-(`Foo.*` means a longer key beginning with Foo's), and declines names that
-have no matching key. The declarations belonging to those keys become the
-targets. `env::load_part` then uses the reader's iterator to read MAIN one
+output. The driver validates INDEX with `susz::index::parse` and sorts
+requests by encoded key. For exact requests with an expanded name table,
+it looks up each distinct key by binary search. Otherwise it merges the
+requests with one ordered scan. `Foo.*` requires a strictly longer key
+beginning with Foo's. Missing names are reported in the caller's order.
+
+The driver sorts matches by declaration id. Each declaration is checked
+once, but every matching name must agree with its record, including
+the different names in an inductive block. When INDEX caps key expansion,
+the driver stores the matched names as shared prefixes and literal
+suffixes. A prefix link skips directly to a fragment that contributes
+at least one byte. The driver reconstructs each complete key for
+verification and releases all marks after loading.
+
+`env::load_part` uses the reader's iterator to read MAIN one
 record at a time, rather than `decode`'s visitor, which cannot stop while
 retaining its state. Reading ends at the last target's record. As each
 target is encountered, its INDEX entry is matched to its record: the offset
