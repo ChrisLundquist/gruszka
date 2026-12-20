@@ -1323,9 +1323,9 @@ pub struct Env<'f> {
     pub decl_dup_params: Vec<bool>,
     pub blocks: Vec<BlockRef>,
     pub known: Known,
-    /// Canonical name to row (NONE), indexed by canonical id (milestone
-    /// 27: a dense vector, was a hash map)
-    pub row_of_canon: Vec<u32>,
+    /// Canonical name to row. Absent when raw ids and canonical ids
+    /// agree, in which case row_of_name serves both lookups.
+    row_of_canon: Option<Vec<u32>>,
     /// Recursor rows: the inductive of the major premise (canonical name), if found.
     rec_major: FxHashMap<u32, u32>,
     /// Per row: 1 + index into NAT_OPS, 100 Nat.succ, 0 other (Lean's
@@ -1366,7 +1366,8 @@ impl<'f> Env<'f> {
         self.row_of_name.get(name as usize).copied().unwrap_or(NONE)
     }
     pub fn known_row(&self, canon: u32) -> u32 {
-        self.row_of_canon.get(canon as usize).copied().unwrap_or(NONE)
+        let rows = self.row_of_canon.as_deref().unwrap_or(&self.row_of_name);
+        rows.get(canon as usize).copied().unwrap_or(NONE)
     }
     /// `nat_op` of a row: nonzero only for the built-in Nat operation (a
     /// safe definition, no universe parameters, the built-in's type, Nat
@@ -1823,9 +1824,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         });
         side.lvls = new_lvls;
     }
-    // constant rows by canonical name (declared names are unique by the format)
-    // milestone 27: by canonical id in a dense vector (no hash map), and
-    // every name id's row gathered from it in parallel chunks
+    // Constant rows by canonical name (declared names are unique by the format).
     let mut row_of_canon: Vec<u32> = vec![NONE; st.canon.pre.len()];
     for (i, c) in ld.consts.iter().enumerate() {
         let k = st.name_canon[c.name as usize] as usize;
@@ -1833,15 +1832,6 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             row_of_canon.resize(k + 1, NONE);
         }
         row_of_canon[k] = i as u32;
-    }
-    let mut row_of_name: Vec<u32> = st.name_canon.clone();
-    {
-        let rc = &row_of_canon;
-        par_chunks(&mut row_of_name, |xs| {
-            for x in xs.iter_mut() {
-                *x = rc.get(*x as usize).copied().unwrap_or(NONE);
-            }
-        });
     }
     // duplicate universe params by value
     let mut decl_dup = ld.decl_dup;
@@ -2134,6 +2124,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
     // the reader's list of proof blocks is `ld.blocks` again (decode_block
     // takes the block it decodes): one copy kept (Mathlib 24 MiB)
     st.blocks = Vec::new();
+    let (row_of_name, row_of_canon) = name_rows(&st.name_canon, row_of_canon);
     Ok(Env {
         nat_op,
         bytes,
@@ -2158,4 +2149,36 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         held_by,
         builtin_canon,
     })
+}
+
+/// Every raw id can index the canonical table directly if the name map
+/// is the identity. An alias can shift every following id.
+fn name_rows(canon: &[u32], rows: Vec<u32>) -> (Vec<u32>, Option<Vec<u32>>) {
+    if canon.len() == rows.len() && canon.iter().enumerate().all(|(i, &c)| i == c as usize) {
+        return (rows, None);
+    }
+    let mut raw = canon.to_vec();
+    par_chunks(&mut raw, |xs| {
+        for x in xs {
+            *x = rows.get(*x as usize).copied().unwrap_or(NONE);
+        }
+    });
+    (raw, Some(rows))
+}
+
+#[test]
+fn name_rows_share_only_an_identity_map() {
+    let rows = vec![NONE, 3, NONE, 0];
+    let (raw, canonical) = name_rows(&[0, 1, 2, 3], rows.clone());
+    assert_eq!(raw, rows);
+    assert!(canonical.is_none());
+
+    // Raw name 2 repeats 1, so the declaration of canonical 3 is raw 4.
+    let (raw, canonical) = name_rows(&[0, 1, 1, 2, 3], rows.clone());
+    assert_eq!(raw, [NONE, 3, 3, NONE, 0]);
+    assert_eq!(canonical.unwrap(), rows);
+
+    let (raw, canonical) = name_rows(&[0, 3, 2, 1], rows.clone());
+    assert_eq!(raw, [NONE, 0, NONE, 3]);
+    assert_eq!(canonical.unwrap(), rows);
 }
