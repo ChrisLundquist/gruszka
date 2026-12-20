@@ -176,9 +176,9 @@ fn finish(code: i32, msg: &str) -> ! {
 /// Declarations grouped by namespace (see `main`), from the canonical
 /// name chains (milestone 24); the order only steers cache reuse, any
 /// order is sound.
-fn ns_order_fast(env: &env::Env) -> Vec<u32> {
+fn ns_order_fast(env: &env::Env, decls: impl ExactSizeIterator<Item = u32> + Clone) -> Vec<u32> {
     use susz::canon::Part;
-    let nd = env.decl_rows.len();
+    let nd = decls.len();
     let cn = &env.st.canon;
     let src = env.bytes;
     // a component as a key: string bytes, or a number (tagged apart)
@@ -192,8 +192,8 @@ fn ns_order_fast(env: &env::Env) -> Vec<u32> {
     let mut gid: Vec<u32> = Vec::with_capacity(nd);
     let mut chain: Vec<u32> = Vec::new();
     let mut pcs: Vec<K> = Vec::new();
-    for d in 0..nd {
-        let (first, _) = env.decl_rows[d];
+    for d in decls.clone() {
+        let (first, _) = env.decl_rows[d as usize];
         let raw = env.consts.name(first);
         chain.clear();
         if (raw as usize) < env.st.name_canon.len() {
@@ -240,11 +240,23 @@ fn ns_order_fast(env: &env::Env) -> Vec<u32> {
         start[i + 1] += start[i];
     }
     let mut out = vec![0u32; nd];
-    for (d, &g) in gid.iter().enumerate() {
-        out[start[g as usize] as usize] = d as u32;
+    for (d, g) in decls.zip(gid) {
+        out[start[g as usize] as usize] = d;
         start[g as usize] += 1;
     }
     out
+}
+
+#[test]
+fn namespace_order_keeps_the_selected_file_indices() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/only/deps.ndjson");
+    let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
+    let Ok(env) = env::load_part(&bytes, None) else { panic!("load subset fixture") };
+    // good (2) and good.twice (7) share a group. An admitted good
+    // must not set the position of good.twice in the second selection.
+    assert_eq!(ns_order_fast(&env, [2, 5, 7].into_iter()), [2, 7, 5]);
+    assert_eq!(ns_order_fast(&env, [5, 6, 7].into_iter()), [5, 6, 7]);
+    assert!(ns_order_fast(&env, std::iter::empty()).is_empty());
 }
 
 /// Milestone 26: the names after `--only`, split at commas, empty ones
@@ -1065,9 +1077,9 @@ pub fn run() {
     // order inside a group (milestone 16; SK_ORDER=ns names it too); with
     // SK_ORDER=file in file order. The kept caches are stamped with
     // declaration indices, so any order is sound.
-    let order: Vec<u32> = match std::env::var("SK_ORDER").as_deref() {
-        Ok("file") => (0..nd as u32).collect(),
-        Ok("ns") | Err(_) => ns_order_fast(env),
+    let by_namespace = match std::env::var("SK_ORDER").as_deref() {
+        Ok("file") => false,
+        Ok("ns") | Err(_) => true,
         Ok(o) => { eprintln!("SK_ORDER={o}: expected file or ns"); std::process::exit(2) }
     };
     // milestone 26: a subset check checks the targets, and before the last
@@ -1079,7 +1091,8 @@ pub fn run() {
     // by the reader.
     let mut unchecked = 0usize;
     let order: Vec<u32> = match &part {
-        None => order,
+        None if by_namespace => ns_order_fast(env, 0..nd as u32),
+        None => (0..nd as u32).collect(),
         Some((_, targets)) => {
             println!("subset: {} declarations asked for; the first {nd} declarations of the file read", targets.len());
             for &t in targets {
@@ -1088,18 +1101,20 @@ pub fn run() {
                     finish(2, &format!("declined: {} is unsafe or partial, which Gruszka does not check", env.name_str(c.name)));
                 }
             }
-            let mut sel = vec![false; nd];
-            for &t in targets {
-                sel[t as usize] = true;
-            }
+            // plan_of returns sorted, distinct indices. Walk them with
+            // MAIN, retaining the original declaration ids. Only selected
+            // rows need name lookups or space in the scheduling tables.
+            let mut todo = Vec::with_capacity(targets.len());
+            let mut next = targets.iter().copied().peekable();
             for d in 0..nd {
-                if sel[d] {
+                if next.peek() == Some(&(d as u32)) {
+                    todo.push(next.next().unwrap());
                     continue;
                 }
                 let c = &env.consts.untraced(env.decl_rows[d].0);
                 let skipped = unsafe_or_partial(c);
                 if !skipped && matches!(c.kind, env::CKind::Quot { .. } | env::CKind::Induct { .. }) {
-                    sel[d] = true;
+                    todo.push(d as u32);
                     continue;
                 }
                 // admitted (counted) or skipped (unsafe, partial: not counted)
@@ -1112,7 +1127,8 @@ pub fn run() {
                     status[d].store(ST_OK, Ordering::Relaxed);
                 }
             }
-            order.into_iter().filter(|&d| sel[d as usize]).collect()
+            debug_assert!(next.next().is_none());
+            if by_namespace { ns_order_fast(env, todo.iter().copied()) } else { todo }
         }
     };
     // Kompot: the trap checks its one declaration; carried outcomes leave
