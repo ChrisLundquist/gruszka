@@ -158,7 +158,20 @@ impl Worker {
     /// Is a region opened here?
     #[inline(always)]
     pub(super) fn reg_wanted(&self) -> bool {
-        (self.vals.len() >= self.reg_at || self.wlit_bytes >= self.reg_lit_at) && !self.scratch
+        !self.scratch && (self.vals.len() >= self.reg_at || self.wlit_bytes >= self.reg_lit_at || self.many_envs())
+    }
+
+    /// Reductions that make at least one environment per value
+    /// fill the environment tables alongside the value arena. Try
+    /// an earlier region after a session budget of new values.
+    /// Count from the enclosing mark so that short nested calls
+    /// leave their cleanup to the enclosing rollback.
+    #[inline(always)]
+    fn many_envs(&self) -> bool {
+        self.eloc.len() >= self.vals.len()
+            && self.vals.len().saturating_sub(self.reg_vm as usize) * std::mem::size_of::<Rec>() >= self.sess_cap
+            && self.sess_cap != 0
+            && self.reg_at != usize::MAX
     }
     #[inline(never)]
     pub(super) fn reg_open(&mut self, v: V) -> Reg {
@@ -1970,10 +1983,52 @@ fn binary_neutrals_find_both_argument_orders_and_forget_cut_slots() {
     }
 }
 
+#[test]
+fn early_regions_wait_for_fresh_values_and_many_environments() {
+    let mut w = rollback_worker();
+    w.reg_at = 1 << 14;
+    w.reg_lit_at = usize::MAX;
+    let x = w.mk_nat(BigUint::one()).unwrap();
+    let mut e = EMPTY;
+    // Reach the cache budget with fewer environment rows than values.
+    while w.vals.len() < 32 {
+        w.mk(Val::Sort(ZERO)).unwrap();
+    }
+    w.sess_cap = std::mem::size_of_val(&w.vals[..]);
+    while w.eloc.len() + 1 < w.vals.len() {
+        e = w.push_env(x, e);
+    }
+    assert!(!w.reg_wanted());
+    e = w.push_env(x, e);
+    assert!(w.reg_wanted());
+    let mark = w.reg_open_marks();
+    assert!(!w.reg_wanted());
+    // The normal value limit still applies inside an early region.
+    w.reg_at = w.vals.len();
+    assert!(w.reg_wanted());
+    w.reg_at = 1 << 14;
+    for _ in 1..mark.vm {
+        e = w.push_env(x, e);
+        w.mk(Val::Sort(ZERO)).unwrap();
+    }
+    assert!(!w.reg_wanted());
+    w.push_env(x, e);
+    w.mk(Val::Sort(ZERO)).unwrap();
+    assert!(w.reg_wanted());
+    w.reg_cut(&mark, vec![], x).unwrap();
+    assert!(w.reg_wanted());
+    w.reg_at = usize::MAX;
+    assert!(!w.reg_wanted());
+    w.reg_at = 1 << 14;
+    // After rollback the old capacity does not count.
+    w.mk(Val::Sort(ZERO)).unwrap();
+    assert!(!w.reg_wanted());
+}
+
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 11 workers), even when
+    // worker its own pair of block arenas (room for 12 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
@@ -1982,7 +2037,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 11).unwrap();
+        region().layout(env.main.len(), 12).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
