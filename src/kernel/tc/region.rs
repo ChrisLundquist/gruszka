@@ -1814,6 +1814,17 @@ fn application_thunks_respect_the_current_binding() {
     let lazy = w.thunk(app, e, 0).unwrap();
     assert!(matches!(w.val(lazy), Val::Thunk { term, env, ls: 0 } if term == app && env == e));
     assert_eq!(w.cdm[i], [app, ey, 0, w.cgen, vy]);
+
+    // In (#0 #0), a projected head contributes an elimination.
+    // The identical projection as an argument contributes its value id.
+    let projected = w.proj_val(x, 0, 1).unwrap();
+    let ep = w.push_env(projected, EMPTY);
+    let v = w.thunk(app, ep, 0).unwrap();
+    let Val::Neu { spine, .. } = w.val(v) else { panic!("expected a neutral application") };
+    assert!(w.spine_has_proj(spine));
+    assert_eq!(w.sp.args(spine).len(), 2);
+    assert_ne!(w.sp.args(spine)[0] & PROJ_BIT, 0);
+    assert_eq!(w.sp.args(spine)[1], projected);
     w.close_var(y, 1);
     w.close_var(x, 0);
 }
