@@ -1453,7 +1453,7 @@ struct Loader {
     consts: Vec<ConstInfo>,
     decl_rows: Vec<(u32, u32)>,
     decl_dup: Vec<bool>,
-    blocks: Vec<BlockRef>,
+    block_count: u32,
 }
 
 fn params(h: &susz::read::Head<'_>) -> Box<[u32]> {
@@ -1474,8 +1474,7 @@ impl<'a> Visit<'a> for Loader {
         push_expr(&mut self.main, &mut self.side, &mut self.lits, 0, 0, 0, &[], None, x);
         Ok(())
     }
-    fn open_block(&mut self, b: &BlockRef) -> bool {
-        self.blocks.push(*b);
+    fn open_block(&mut self, _b: &BlockRef) -> bool {
         false
     }
     fn decl(&mut self, index: u32, _offset: u64, d: &Decl<'a>) -> Result<(), ()> {
@@ -1513,8 +1512,11 @@ impl<'a> Visit<'a> for Loader {
                 push(head.name, params(head), head.ty, 3, CKind::Quot { kind: *kind })
             }
             Decl::ThmBlock { head, block, .. } => {
-                let i = self.blocks.len() as u32 - 1;
-                debug_assert_eq!(self.blocks[i as usize], *block);
+                // Susz appends one BlockRef for each such declaration, in
+                // order, both in decode and in the --only record loop.
+                debug_assert_eq!((block.decl, block.name), (index, head.name));
+                let i = self.block_count;
+                self.block_count += 1;
                 push(head.name, params(head), head.ty, 3, CKind::Thm { value: Sealed(ThmVal::Block(i)) })
             }
             Decl::Inductive(ind) => {
@@ -1692,7 +1694,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         consts: Vec::new(),
         decl_rows: Vec::new(),
         decl_dup: Vec::new(),
-        blocks: Vec::new(),
+        block_count: 0,
     };
     let failed = |f: susz::read::Failure| {
         if f.class.declines() { LoadError::Decline(f.to_string()) } else { LoadError::Reject(f.to_string()) }
@@ -1733,9 +1735,6 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
                             if let Some(w) = mark_wrong(e, keys, *index, offset - start, decl, proofs, m.state(), bytes) {
                                 return Err(LoadError::IndexInvalid(format!("INDEX @ {}: {w}", p.index_at)));
                             }
-                        }
-                        if let Decl::ThmBlock { block, .. } = decl {
-                            ld.open_block(block);
                         }
                         read = index + 1;
                         ld.decl(*index, *offset, decl)
@@ -2131,9 +2130,10 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         }
     }
     let builtin_canon: Vec<u32> = BUILTINS.iter().map(|p| find(p)).collect();
-    // the reader's list of proof blocks is `ld.blocks` again (decode_block
-    // takes the block it decodes): one copy kept (Mathlib 24 MiB)
-    st.blocks = Vec::new();
+    // Keep just the reader's table from the start. decode_block gets
+    // the BlockRef from its caller and needs only the rest of State.
+    debug_assert_eq!(ld.block_count as usize, st.blocks.len());
+    let blocks = std::mem::take(&mut st.blocks);
     Ok(Env {
         nat_op,
         bytes,
@@ -2149,7 +2149,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         row_of_name,
         decl_rows: ld.decl_rows,
         decl_dup_params: decl_dup,
-        blocks: ld.blocks,
+        blocks,
         known,
         row_of_canon,
         rec_major,
@@ -2158,4 +2158,38 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         held_by,
         builtin_canon,
     })
+}
+
+#[test]
+fn proof_block_indices_skip_shared_main_proofs() {
+    // Exercise the --only record loop without touching the shared term
+    // arena. Only the declaration records are needed to assign block ids.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/only/deps.ndjson");
+    let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
+    let file = susz::read::File::open(&bytes).unwrap();
+    let mut input = file.main();
+    let mut ld = Loader {
+        main: region().main_cols(0), side: Side::new(), lits: vec![], file_lvls: vec![],
+        consts: vec![], decl_rows: vec![], decl_dup: vec![], block_count: 0,
+    };
+    let mut main_proof = false;
+    while let Some(event) = input.next() {
+        let susz::read::Event::Decl { index, offset, decl } = event.unwrap() else { continue };
+        ld.decl(index, offset, &decl).unwrap();
+        if let Decl::ThmBlock { block, .. } = decl {
+            assert!(!ld.open_block(&block));
+        }
+        if let CKind::Thm { value } = ld.consts.last().unwrap().kind {
+            match value.peek() {
+                ThmVal::Main(_) => main_proof = true,
+                ThmVal::Block(i) => {
+                    let b = input.state().blocks[i as usize];
+                    assert_eq!(b.decl, index);
+                    assert_eq!(b.name, ld.consts.last().unwrap().name);
+                }
+            }
+        }
+        assert_eq!(ld.block_count as usize, input.state().blocks.len());
+    }
+    assert!(main_proof && ld.block_count >= 2);
 }
