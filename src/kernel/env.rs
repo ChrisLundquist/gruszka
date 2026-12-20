@@ -74,8 +74,9 @@ pub struct Node {
     /// larger range sets `too_deep` and the file or block is declined.
     pub rng: u16,
     pub kind: u8,
-    /// The one byte nobody uses: every pear has a pestka.
-    pub _pestka: u8,
+    /// Open inference has visited this worker-local block node.
+    /// Always zero in shared MAIN.
+    pub infer_seen: u8,
 }
 
 /// Four nodes to a 64-byte cache line. Growing `Node` past 16 bytes costs
@@ -438,7 +439,7 @@ impl Cols {
             }
         };
         unsafe {
-            self.n_ptr.add(self.len).write(Node { a, b, u: w, rng: r.min(u16::MAX as u32) as u16, kind: k, _pestka: 0 });
+            self.n_ptr.add(self.len).write(Node { a, b, u: w, rng: r.min(u16::MAX as u32) as u16, kind: k, infer_seen: 0 });
         }
         self.len += 1;
     }

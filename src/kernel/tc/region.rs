@@ -1830,6 +1830,30 @@ fn application_thunks_respect_the_current_binding() {
 }
 
 #[test]
+fn block_inference_marker_belongs_to_the_node() {
+    let mut w = rollback_worker();
+    let t = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
+    assert!(!w.first_block_check(t));
+    assert_eq!(w.node(t).infer_seen, 0);
+    // A poisoned session may start with dummy nodes.
+    w.new_session(1);
+    let node = w.blk.base + w.blk.len() as u32;
+    w.blk.push(APP, t, t, 0, 1, 1);
+    assert_eq!(w.first_block_check(node), !KOMPOT);
+    assert!(!w.first_block_check(node));
+    w.enter_scratch();
+    let other = w.blk.base + w.blk.len() as u32;
+    w.blk.push(APP, t, t, 0, 1, 1);
+    assert_eq!(w.first_block_check(other), !KOMPOT);
+    w.leave_scratch();
+    assert!(!w.first_block_check(node));
+    w.new_session(1);
+    assert_eq!(w.blk.base + w.blk.len() as u32, node);
+    w.blk.push(APP, t, t, 0, 1, 1);
+    assert_eq!(w.first_block_check(node), !KOMPOT);
+}
+
+#[test]
 fn used_entry_ids_do_not_wrap() {
     let mut w = rollback_worker();
     let key = |a: u32| smallvec::SmallVec::<[u32; 8]>::from_slice(&[1, 0, a]);
@@ -1844,7 +1868,7 @@ fn used_entry_ids_do_not_wrap() {
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 8 workers), even when
+    // worker its own pair of block arenas (room for 16 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
@@ -1853,7 +1877,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 8).unwrap();
+        region().layout(env.main.len(), 16).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
