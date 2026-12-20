@@ -15,7 +15,8 @@ types together. Among the first 16 binders of the declared type, the
 scheduler picks the first domain that is a constant or an application.
 Declarations with the same MAIN id for this domain share a group. This can
 keep the same instances and their reductions in a worker's session. The
-bound limits repeated walks of long types. Other declarations and all
+bound keeps scheduling work per type constant even when many declarations
+share a long chain of binders. Other declarations and all
 tracing runs use the first two namespace components as the group key.
 Groups follow first appearance, with file order inside each group.
 
@@ -1448,7 +1449,7 @@ full check rejects.
 - `src/plain.rs`, `src/trace.rs`, `src/main.rs`: the checker compiled
   twice, without and with Kompot's tracer; the binary picks one per run.
 - `scripts/`: soundness gates (`gates.sh`: small tests, adversarial vectors
-  at 1 and 4 workers in file and namespace order; `gates_all.sh`: every
+  at 1 and 4 workers in file and default order; `gates_all.sh`: every
   gate, poisoned corpora and Pestka parity in both orders), test runner, perf
   runner, measurement under the shared lock (`measure.sh`, `withlock.sh`),
   the PGO build (`build-pgo.sh`), adversarial vectors, ndjson pretty
