@@ -14,3 +14,11 @@ Each `good_expected_*.ndjson` and `bad_expected_*.ndjson` pair consists of small
 | `dependent_codomain` | The result type depends on a different value from the one passed to the outer function. |
 | `type_alias` | The domain alias unfolds to `B` when `T` is required. The good version unfolds to `T`. |
 | `capture_64` | A lambda passed to `k : (B → T) → T` reads its 64th enclosing variable, just beyond the first mask word. That outermost variable has type `T` in the good case and `B` in the bad case. |
+
+## Nested binders
+
+Two additional pairs check the same rule under nested binders. In
+`nested_lambda_shared` the second use of a shared function changes
+the required type of its inner argument. In `nested_let_erased` the
+body ignores a let binding with an ill-typed value. Both must reject
+at `probe` even if a previous visit used a different checking path.

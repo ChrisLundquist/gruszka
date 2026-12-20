@@ -1277,6 +1277,9 @@ pub struct Worker {
     prop_ind: CMap<u32, bool, 27>,
     // context
     pub cur_decl: u32,
+    /// One bit per bucket of nested terms already guided this declaration.
+    /// A collision sends a term through ordinary checked inference.
+    guided: u64,
     /// milestone 59: the shifts whose bits were taken without them
     /// (`nat_bits_of_shift`), and whether one of them was then shifted in
     /// full to a big literal anyway (a loop's next state: LyOm's tw_checks
@@ -1853,6 +1856,7 @@ impl Worker {
             ll_term_map: Default::default(),
             prop_ind: Default::default(),
             cur_decl: 0,
+            guided: 0,
             fused: Default::default(),
             fuse_off: false,
             self_vis: 0,
@@ -2500,6 +2504,7 @@ impl Worker {
         #[cfg(debug_assertions)]
         self.vstack.clear();
         self.cur_decl = d;
+        self.guided = 0;
         #[cfg(feature = "cnt")]
         super::natcnt::set_decl_t(d, self.ticks);
         self.self_vis = 0;
@@ -11922,17 +11927,62 @@ impl Worker {
         is_lam(n.kind) && !self.deep_zone && (n.rng <= 63 || !self.p2())
     }
 
-    /// Open one binder against its expected type. Infer the body through
-    /// the usual checked cache, so a shared binder chain is not walked
-    /// afresh at each application site.
+    // Each extra step claims a bit, at most once per declaration
+    // attempt. A collision always falls back to checked inference.
+    // Term numbers can change when carrying a trace to another export.
+    // Keep the tracer on the original single-binder path.
+    #[inline(always)]
+    fn first_guidance(seen: &mut u64, t: u32) -> bool {
+        if KOMPOT {
+            return false;
+        }
+        let bit = 1u64.wrapping_shl(t);
+        let first = *seen & bit == 0;
+        *seen |= bit;
+        first
+    }
+
+    /// Use the expected type for the first lambda and for a bounded
+    /// number of nested lambdas and lets. A shared chain must not be
+    /// walked from scratch at every application.
     #[inline(never)]
-    fn check_against(&mut self, t: u32, e: u32, ls: u32, tv: V) -> R<()> {
+    fn check_against(&mut self, mut t: u32, mut e: u32, ls: u32, mut tv: V) -> R<()> {
         self.tick()?;
-        if is_lam(self.tk(t)) && !self.deep_zone {
-            let w = if self.is_pi_val(tv) { tv } else { self.whnf(tv)? };
-            if self.is_pi_val(w) {
-                // Even a domain that reduces to the right value could
-                // hide an ill-typed argument or an undeclared level.
+        let d0 = self.vdepth;
+        let mut xs = ArgVec::new();
+        let r = (|| {
+            let mut first = true;
+            loop {
+                if self.tk(t) == LET && !self.deep_zone && Self::first_guidance(&mut self.guided, t) {
+                    first = false;
+                    self.tick()?;
+                    let (ty, val) = (self.ta(t), self.tb(t));
+                    let sort = self.infer(ty, e, ls, true)?;
+                    self.sort_of(sort, "let type")?;
+                    let got = self.infer(val, e, ls, true)?;
+                    let want = self.eval(ty, e, ls)?;
+                    if !self.defeq(got, want)? {
+                        return reject("let value type mismatch");
+                    }
+                    t = self.let_body(t);
+                    e = self.push_arg(val, e, ls, e, t)?;
+                    continue;
+                }
+                if !is_lam(self.tk(t)) || self.deep_zone {
+                    break;
+                }
+                if !first {
+                    if KOMPOT || !self.check_lambda_arg(t) || !Self::first_guidance(&mut self.guided, t) {
+                        break;
+                    }
+                    self.tick()?;
+                }
+                first = false;
+                let w = if self.is_pi_val(tv) { tv } else { self.whnf(tv)? };
+                if !self.is_pi_val(w) {
+                    break;
+                }
+                // Validate the domain even when conversion would erase it.
                 let d = self.ta(t);
                 let s = self.infer(d, e, ls, true)?;
                 self.sort_of(s, "binder domain")?;
@@ -11941,26 +11991,22 @@ impl Worker {
                 if dv != expected && !self.defeq(dv, expected)? {
                     return reject("lambda domain mismatch");
                 }
-                let d0 = self.vdepth;
                 let x = self.open_var(dv)?;
-                let r = (|| {
-                    let e = self.push_env(x, e);
-                    let expected = self.bind_body(w, x)?;
-                    let got = self.infer(self.tb(t), e, ls, true)?;
-                    if !self.defeq(got, expected)? {
-                        return reject("lambda body mismatch");
-                    }
-                    Ok(())
-                })();
-                self.close_var(x, d0);
-                return r;
+                xs.push(x);
+                e = self.push_env(x, e);
+                t = self.tb(t);
+                tv = self.bind_body(w, x)?;
             }
+            let got = self.infer(t, e, ls, true)?;
+            if !self.defeq(got, tv)? {
+                return reject(if xs.is_empty() { "value's type does not match the expected type" } else { "lambda body mismatch" });
+            }
+            Ok(())
+        })();
+        for (i, &x) in xs.iter().enumerate().rev() {
+            self.close_var(x, d0 + i as u32);
         }
-        let vt = self.infer(t, e, ls, true)?;
-        if !self.defeq(vt, tv)? {
-            return reject("value's type does not match the expected type");
-        }
-        Ok(())
+        r
     }
 
     /// The declared type was checked just before the value. While their
@@ -12579,6 +12625,22 @@ fn hmix(h: u64, x: u64) -> u64 {
 #[cfg(test)]
 mod projected_env_tests {
     use super::*;
+
+    #[test]
+    fn guidance_is_bounded_even_on_collisions() {
+        let mut seen = 0;
+        if KOMPOT {
+            assert!(!Worker::first_guidance(&mut seen, 0));
+            assert_eq!(seen, 0);
+            return;
+        }
+        for i in 0..u64::BITS {
+            assert!(Worker::first_guidance(&mut seen, i));
+            assert!(!Worker::first_guidance(&mut seen, i + u64::BITS));
+            assert!(!Worker::first_guidance(&mut seen, i));
+        }
+        assert!(!Worker::first_guidance(&mut seen, u32::MAX));
+    }
 
     #[test]
     fn prefix_key_needs_tag_and_current_context() {
