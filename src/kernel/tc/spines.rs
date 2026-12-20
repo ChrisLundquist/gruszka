@@ -71,8 +71,8 @@ pub struct Slot(usize, u32);
 impl Spines {
     /// Milestone 15: the header word of spine `s`, read without a bounds
     /// check. Invariant (S): a spine id other than EMPTY was returned by
-    /// `make` in the current session (`d` only grows until `clear`, which
-    /// happens at a session boundary with the value arena), and `make`
+    /// `make` or `make_inline` in the current session (`d` only grows until
+    /// `clear`, at a session boundary with the value arena), and each
     /// writes the header and all `n` elims, so `s + 1 + n <= d.len()`.
     /// Debug builds assert it.
     #[inline(always)]
@@ -254,6 +254,7 @@ impl Spines {
     /// The neutral value `head` applied to spine `base` (EMPTY: none) and
     /// then `extra` (not both empty): `Ok(value)` when it exists, else where
     /// to put it (`add`, with no other call in between).
+    #[inline]
     pub fn find(&mut self, vals: &[super::Rec], head: Head, base: u32, extra: &[u32]) -> Result<V, Slot> {
         if (self.n + 1) * 2 > self.tab.len() {
             self.grow(vals);
@@ -307,6 +308,18 @@ impl Spines {
             }
             j = (j + 1) & mask;
         }
+    }
+
+    /// The length word and argument ids are contiguous in the caller.
+    /// Validate the header before installing it (invariant S).
+    #[inline]
+    pub fn make_inline(&mut self, words: &[u32]) -> u32 {
+        let id = self.d.len();
+        assert!(words[0] <= LEN_MASK && words[0] as usize + 1 == words.len());
+        assert!(id + words.len() < EMPTY as usize, "spine arena limit");
+        debug_assert!(words[1..].iter().all(|&v| v & PROJ_BIT == 0));
+        self.d.extend_from_slice(words);
+        id as u32
     }
 
     /// A new spine: `base` followed by `extra`.
@@ -424,6 +437,29 @@ impl Spines {
 mod tests {
     use super::*;
     use super::super::{Memo, Rec};
+
+    #[test]
+    fn inline_spines_are_found_with_an_existing_prefix() {
+        let mut sp = Spines::new(4096);
+        let mut vals = Vec::new();
+        let head = Head::Const(7, 0);
+        let mut base = EMPTY;
+        for n in 1..16 {
+            let mut words = vec![n];
+            words.extend(0..n);
+            let args = &words[1..];
+            let slot = sp.find(&vals, head, EMPTY, args).unwrap_err();
+            let spine = sp.make_inline(&words);
+            let v = vals.len() as V;
+            vals.push(Rec { v: Val::Neu { head, spine }, m: Memo::NEW });
+            sp.add(slot, v);
+            assert_eq!(sp.args(spine), args);
+            assert_eq!(sp.flags(spine), 0);
+            assert_eq!(sp.find(&vals, head, base, &[n - 1]).ok(), Some(v));
+            assert!(sp.find(&vals, head, base, &[PROJ_BIT | (n - 1)]).is_err());
+            base = spine;
+        }
+    }
 
     #[test]
     fn growth_skips_dirty_slots_then_clears_and_reuses() {

@@ -3603,10 +3603,13 @@ impl Worker {
         if base == EMPTY && extra.is_empty() {
             return self.intern(Val::Neu { head, spine: EMPTY });
         }
-        self.neu_spine(head, base, extra)
+        self.neu_spine::<false>(head, base, extra)
     }
+    // An inline application brings its own length word and has no base.
+    // Leave that word out of both the hash and the equality check.
     #[inline(never)]
-    fn neu_spine(&mut self, head: Head, base: u32, extra: &[u32]) -> R<V> {
+    fn neu_spine<const INLINE: bool>(&mut self, head: Head, base: u32, words: &[u32]) -> R<V> {
+        let (base, extra) = if INLINE { (EMPTY, &words[1..]) } else { (base, words) };
         cn!(970);
         cn!(P_SPINE);
         match self.sp.find(&self.vals, head, base, extra) {
@@ -3618,7 +3621,7 @@ impl Worker {
                 if self.vals.len() >= self.vals.cap() {
                     return decline(VALS_FULL);
                 }
-                let s = self.sp.make(base, extra);
+                let s = if INLINE { self.sp.make_inline(words) } else { self.sp.make(base, extra) };
                 let v = self.mk(Val::Neu { head, spine: s })?;
                 let j = self.sp.add(slot, v);
                 self.ulog(Undo::Sp(j as u32));
@@ -4554,7 +4557,16 @@ impl Worker {
             };
             *arg = av;
         }
-        let v = self.neu(head, sp0, xs)?;
+        // With a spare word before the arguments, the scratch buffer
+        // already has room for a whole spine. Only value ids were put
+        // there, so no scan for projections is needed. A full buffer,
+        // a spilled argument list or an existing prefix takes the general path.
+        let v = if sp0 == EMPTY && start != 0 && n != 0 {
+            inline[start - 1] = n as u32;
+            self.neu_spine::<true>(head, EMPTY, &inline[start - 1..])?
+        } else {
+            self.neu(head, sp0, xs)?
+        };
         Ok(Some(v))
     }
 
