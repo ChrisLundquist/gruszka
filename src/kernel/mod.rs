@@ -250,13 +250,13 @@ fn ns_order_fast(env: &env::Env, decls: impl ExactSizeIterator<Item = u32> + Clo
 #[test]
 fn namespace_order_keeps_the_selected_file_indices() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/only/deps.ndjson");
-    let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
-    let Ok(env) = env::load_part(&bytes, None) else { panic!("load subset fixture") };
-    // good (2) and good.twice (7) share a group. An admitted good
-    // must not set the position of good.twice in the second selection.
-    assert_eq!(ns_order_fast(&env, [2, 5, 7].into_iter()), [2, 7, 5]);
-    assert_eq!(ns_order_fast(&env, [5, 6, 7].into_iter()), [5, 6, 7]);
-    assert!(ns_order_fast(&env, std::iter::empty()).is_empty());
+    env::with_schedule_env(path, |env| {
+        // good (2) and good.twice (7) share a group. An admitted good
+        // must not set the position of good.twice in the second selection.
+        assert_eq!(ns_order_fast(env, [2, 5, 7].into_iter()), [2, 7, 5]);
+        assert_eq!(ns_order_fast(env, [5, 6, 7].into_iter()), [5, 6, 7]);
+        assert!(ns_order_fast(env, std::iter::empty()).is_empty());
+    });
 }
 
 /// Milestone 26: the names after `--only`, split at commas, empty ones
