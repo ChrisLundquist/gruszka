@@ -4658,8 +4658,54 @@ impl Worker {
         }
         Ok(fv)
     }
+    /// A captured function that forwards variables to a constant.
+    /// Fetch the bound arguments from the call itself, and only the
+    /// older variables from the captured environment.
+    #[inline(never)]
+    fn forwarded_call(&mut self, mut term: u32, env: u32, ls: u32, args: &[V]) -> R<Option<V>> {
+        for _ in args {
+            if !is_lam(self.tk(term)) {
+                return Ok(None);
+            }
+            term = self.tb(term);
+        }
+        let mut buf = [0u32; 16];
+        let mut start = buf.len();
+        while self.tk(term) == APP {
+            let arg = self.node(self.tb(term));
+            if arg.kind != BVAR || start == 0 {
+                return Ok(None);
+            }
+            start -= 1;
+            let j = arg.a as usize;
+            buf[start] = if j < args.len() {
+                args[args.len() - 1 - j]
+            } else {
+                let Some(x) = self.env_at(env, (j - args.len()) as u32) else { return Ok(None) };
+                if x == HOLE {
+                    return Ok(None);
+                }
+                x
+            };
+            term = self.ta(term);
+        }
+        if self.tk(term) != CONST || start == buf.len() {
+            return Ok(None);
+        }
+        let row = self.row_of(self.ta(term));
+        if row == NONE || !self.visible(row) {
+            return Ok(None);
+        }
+        self.eval_tick()?;
+        let llr = self.const_ll(term, ls);
+        Ok(Some(self.neu(Head::Const(row, llr), EMPTY, &buf[start..])?))
+    }
+
     /// The lambda `term` (in `env`, `ls`) applied to the non-empty `args`.
     fn beta_from(&mut self, mut term: u32, mut env: u32, mut ls: u32, args: &[V]) -> R<V> {
+        if env != EMPTY && !self.tr.on() && let Some(v) = self.forwarded_call(term, env, ls, args)? {
+            return Ok(v);
+        }
         let n = args.len();
         let mut i = 0;
         loop {
