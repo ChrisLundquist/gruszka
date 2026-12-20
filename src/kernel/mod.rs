@@ -293,6 +293,10 @@ fn plan_of(bytes: &[u8], path: &str, names: &[String]) -> Result<(env::Part, Vec
         Err(susz::index::IndexError::Invalid(m)) => return Err((2, format!("index invalid: INDEX @ {at}: {m}"))),
         Err(e) => return Err((2, format!("index invalid: INDEX @ {at}: {e}"))),
     };
+    plan_index(&ix, at, names)
+}
+
+fn plan_index(ix: &susz::index::Index<'_>, at: u64, names: &[String]) -> Result<(env::Part, Vec<u32>), (i32, String)> {
     // (text, key, under)
     let asks: Vec<(&str, Vec<u8>, bool)> = names
         .iter()
@@ -303,20 +307,59 @@ fn plan_of(bytes: &[u8], path: &str, names: &[String]) -> Result<(env::Part, Vec
         .collect();
     let mut hit = vec![false; asks.len()];
     let mut by_decl: rustc_hash::FxHashMap<u32, Vec<Vec<u8>>> = Default::default();
-    let _ = ix.try_for_each(|k, d| -> Result<(), ()> {
-        let mut any = false;
-        for (j, (_, key, under)) in asks.iter().enumerate() {
-            let yes = if *under { k.len() > key.len() && k.starts_with(key) } else { k == key.as_slice() };
-            if yes {
+    if asks.iter().all(|a| !a.2) {
+        // The INDEX is ordered by encoded bytes, not dotted strings.
+        // Mark every spelling of the same key, but check its record once.
+        let mut exact: Vec<_> = asks.iter().enumerate().map(|(j, a)| (a.1.as_slice(), j)).collect();
+        exact.sort_unstable();
+        let mut groups = exact.chunk_by(|a, b| a.0 == b.0);
+        let mut found = |group: &[(&[u8], usize)], d| {
+            for &(_, j) in group {
                 hit[j] = true;
-                any = true;
             }
+            by_decl.entry(d).or_default().push(group[0].0.to_vec());
+        };
+        if ix.expanded() {
+            // Binary search is available while the expanded keys fit.
+            for group in groups {
+                if let Some(d) = ix.find(group[0].0) {
+                    found(group, d);
+                }
+            }
+        } else {
+            // A capped INDEX would scan once per find. Merge the sorted
+            // requests with one walk of the already validated table.
+            let mut next = groups.next();
+            let _ = ix.try_for_each(|k, d| {
+                while let Some(group) = next {
+                    if group[0].0 > k {
+                        return Ok(());
+                    }
+                    next = groups.next();
+                    if group[0].0 == k {
+                        found(group, d);
+                        return Ok(());
+                    }
+                }
+                Err(())
+            });
         }
-        if any {
-            by_decl.entry(d).or_default().push(k.to_vec());
-        }
-        Ok(())
-    });
+    } else {
+        let _ = ix.try_for_each(|k, d| -> Result<(), ()> {
+            let mut any = false;
+            for (j, (_, key, under)) in asks.iter().enumerate() {
+                let yes = if *under { k.len() > key.len() && k.starts_with(key) } else { k == key.as_slice() };
+                if yes {
+                    hit[j] = true;
+                    any = true;
+                }
+            }
+            if any {
+                by_decl.entry(d).or_default().push(k.to_vec());
+            }
+            Ok(())
+        });
+    }
     let miss: Vec<&str> = asks.iter().zip(&hit).filter(|(_, h)| !**h).map(|(a, _)| a.0).collect();
     if !miss.is_empty() {
         return Err((2, format!("declined: not found: {}: the file's INDEX declares no such name", miss.join(", "))));
@@ -326,6 +369,32 @@ fn plan_of(bytes: &[u8], path: &str, names: &[String]) -> Result<(env::Part, Vec
     let up_to = targets.last().map_or(0, |&t| t + 1);
     let marks = by_decl.into_iter().map(|(d, keys)| (d, (ix.entries[d as usize], keys))).collect();
     Ok((env::Part { up_to, marks, index_at: at }, targets))
+}
+
+#[test]
+fn subset_targets_follow_encoded_order_and_keep_missing_names_in_request_order() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/only/deps.ndjson");
+    let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
+    let file = susz::read::File::open(&bytes).unwrap();
+    for cap in [0, u64::MAX] {
+        let ix = susz::index::parse_capped(&file, cap).unwrap();
+        assert_eq!(ix.expanded(), cap != 0);
+        let plan = |names: &[&str]| plan_index(&ix, 1, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        // "badDep" sorts after "good" in INDEX because length precedes bytes.
+        let (part, targets) = plan(&["last", "badDep", "good", "A", "good", "last"]).unwrap();
+        assert_eq!(targets, [0, 2, 3, 6]);
+        assert_eq!(part.up_to, 7);
+        for (d, name) in [(0, "A"), (2, "good"), (3, "badDep"), (6, "last")] {
+            let (entry, keys) = &part.marks[&d];
+            assert_eq!(*entry, ix.entries[d as usize]);
+            assert_eq!(keys, &[susz::index::key_of_dotted(name)]);
+        }
+        let err = plan(&["zoo", "last", "zero", "A", "zoo", "missing"]).err().unwrap();
+        assert_eq!(err, (2, "declined: not found: zoo, zero, zoo, missing: the file's INDEX declares no such name".into()));
+        let (part, targets) = plan(&["good.*", "good", "good.twice"]).unwrap();
+        assert_eq!(targets, [2, 7]);
+        assert_eq!(part.marks[&7].1, [susz::index::key_of_dotted("good.twice")]);
+    }
 }
 
 /// Unsafe or partial: Gruszka keeps it out of the logical environment.
