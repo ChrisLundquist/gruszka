@@ -1736,15 +1736,15 @@ fn default_workers() -> usize {
 #[test]
 fn domain_and_namespace_groups_keep_distinct_ids() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/scheduling/domains.ndjson");
-    let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
-    let Ok(env) = env::load_part(&bytes, None) else { panic!("load scheduling fixture") };
-    // A, B, first (A → A), C.x, other (B → B), again (A → A), C.y.
-    // C is a namespace group introduced between two domain groups.
-    // Only plain checking brings first and again together.
-    let order = ns_order_fast(&env, 0..7);
-    if TRACING {
-        assert_eq!(order, [0, 1, 2, 3, 6, 4, 5]);
-    } else {
-        assert_eq!(order, [0, 1, 2, 5, 3, 6, 4]);
-    }
+    env::with_schedule_env(path, |env| {
+        // A, B, first (A → A), C.x, other (B → B), again (A → A), C.y.
+        // C is a namespace group introduced between two domain groups.
+        // Only plain checking brings first and again together.
+        let order = ns_order_fast(env, 0..7);
+        if TRACING {
+            assert_eq!(order, [0, 1, 2, 3, 6, 4, 5]);
+        } else {
+            assert_eq!(order, [0, 1, 2, 5, 3, 6, 4]);
+        }
+    });
 }
