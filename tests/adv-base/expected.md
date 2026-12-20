@@ -22,3 +22,10 @@ Two additional pairs check the same rule under nested binders. In
 the required type of its inner argument. In `nested_let_erased` the
 body ignores a let binding with an ill-typed value. Both must reject
 at `probe` even if a previous visit used a different checking path.
+
+## Last argument of an application
+
+The `spine_last_argument` pair applies a let-bound function to fifteen
+arguments. Its result indexes a dependent type. Fifteen arguments leave
+one free word in the inline buffer. The bad case changes just the last
+argument in the value, so it must reject at `probe`.
