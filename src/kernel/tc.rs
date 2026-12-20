@@ -7095,7 +7095,11 @@ impl Worker {
             // equal entries, one id, covered by the front). On Mathlib
             // 9.2 M such entries were written and 0.36 M read
             let r = self.trng(t);
-            let all = r <= 63 && (self.used_mask(t) & ((1u64 << r) - 1)).count_ones() == self.eloc_of(env).1;
+            // A first visit to this block term can use the front
+            // alone. On every later miss, including another binding
+            // or a collision, keep the usual cache and shifted checks.
+            let all = r <= 63 && (self.first_block_check(t)
+                || (self.used_mask(t) & ((1u64 << r) - 1)).count_ones() == self.eloc_of(env).1);
             if all {
                 if STATS { self.stats.infer_misses += 1; }
                 if KNOBS { self.sh_branch = 0; }
@@ -8029,6 +8033,18 @@ impl Worker {
             _ => true,
         }
     }
+    // Only the worker's current proof block is writable. The marker
+    // records a visit, never a typing fact. It may survive a rollback.
+    // Reusing the block slot writes a new node with a clear marker.
+    #[inline(always)]
+    fn first_block_check(&mut self, t: u32) -> bool {
+        if KOMPOT || t < self.mlen {
+            return false;
+        }
+        let n = &mut self.blk.n_mut()[(t - self.m) as usize];
+        std::mem::replace(&mut n.infer_seen, 1) == 0
+    }
+
     /// The entries of `env` that term `t` reads, as one id per declaration
     /// (the used mask and the values at its bits); None past 63 entries.
     fn used_env_id(&mut self, t: u32, env: u32) -> Option<u32> {
