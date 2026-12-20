@@ -1,9 +1,9 @@
 //! Spines as slices (milestone 12). A neutral value's eliminations
 //! (arguments and projections, first applied first) are one run of words.
-//! Neutral values with a non-empty spine are hash-consed here as a whole,
-//! head and elims hashed once: one probe per neutral, where cons cells took
-//! one probe per cell plus one for the value. Equal heads and elims still
-//! give one value id; a spine id belongs to its neutral value.
+//! Non-empty neutrals are indexed here by their head and elims unless
+//! the value slot after a binary application’s youngest argument holds
+//! that application (see Worker::neu_spine). In either case equal heads
+//! and elims give one value id. Each spine belongs to its neutral value.
 
 use super::{Head, V, Val};
 
