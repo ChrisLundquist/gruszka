@@ -1864,3 +1864,32 @@ fn shared_applications_in_one_slot_are_made_once() {
     assert!(w.canon_own.len() <= 6 * 64);
     assert_eq!(w.thunk(t, env, 0).unwrap(), v);
 }
+
+#[test]
+fn generation_wrap_forgets_cached_applications_after_a_cut() {
+    let mut w = rollback_worker();
+    let ty = w.intern(Val::Sort(ZERO)).unwrap();
+    let x = w.fresh(ty).unwrap();
+    let env = w.push_env(x, EMPTY);
+    let z = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
+    let app = w.blk.base + w.blk.len() as u32;
+    w.blk.push(APP, z, z, 0, 1, 1);
+    w.p1_active = true;
+    w.dmm.cdm = 0;
+    w.canon_lost = 1; // one lost result fills the one-slot budget
+    let mark = w.reg_open_marks();
+    let old = w.thunk(app, env, 0).unwrap();
+    assert_eq!(w.canon_kept(app, env, 0), Some(old));
+
+    // Simulate intervening cuts without a lookup in the fallback table.
+    let generation = w.cgen;
+    w.gen_top = u32::MAX;
+    w.cgen = u32::MAX;
+    w.reg_cut(&mark, vec![], x).unwrap();
+    assert_eq!(w.cgen, generation);
+    let reused = w.mk(Val::Sort(ZERO)).unwrap();
+    assert_eq!(reused, old);
+    let new = w.thunk(app, env, 0).unwrap();
+    assert_ne!(new, reused);
+    assert!(matches!(w.val(new), Val::Neu { .. }));
+}

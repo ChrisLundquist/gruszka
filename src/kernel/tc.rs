@@ -2606,6 +2606,8 @@ impl Worker {
             self.ktab.iter_mut().for_each(|s| *s = 0);
             self.stab.iter_mut().for_each(|s| *s = 0);
             self.cdm.iter_mut().for_each(|s| *s = [0; 5]);
+            // The fallback may still carry the generation about to be reused.
+            self.canon_gen = 0;
             self.ifr.iter_mut().for_each(|s| *s = [0; 6]);
             self.shr.iter_mut().for_each(|s| *s = [0; 8]);
             self.tdm.iter_mut().for_each(|s| *s = [0; 8]);
