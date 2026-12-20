@@ -1854,6 +1854,29 @@ fn block_inference_marker_belongs_to_the_node() {
 }
 
 #[test]
+fn first_visit_stays_recorded_when_shift_cost_changes() {
+    let mut w = rollback_worker();
+    let t = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
+    let node = w.blk.base + w.blk.len() as u32;
+    w.blk.push(APP, t, t, 0, 1, 1);
+    // Cross a wrap of the low tick word. A tie permits the
+    // shortcut, but only on a previously unseen node.
+    w.ticks = u32::MAX;
+    w.work_t = w.ticks;
+    w.decl_work0 = w.work();
+    w.set_alarm();
+    w.tick().unwrap();
+    assert_eq!(w.work() - w.decl_work0, 1);
+    w.sh_saved = 2;
+    assert!(!w.first_block_check(node));
+    w.tick().unwrap();
+    assert!(!w.first_block_check(node));
+    let fresh = w.blk.base + w.blk.len() as u32;
+    w.blk.push(APP, t, t, 0, 1, 1);
+    assert_eq!(w.first_block_check(fresh), !KOMPOT);
+}
+
+#[test]
 fn used_entry_ids_do_not_wrap() {
     let mut w = rollback_worker();
     let key = |a: u32| smallvec::SmallVec::<[u32; 8]>::from_slice(&[1, 0, a]);

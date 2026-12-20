@@ -8042,7 +8042,11 @@ impl Worker {
             return false;
         }
         let n = &mut self.blk.n_mut()[(t - self.m) as usize];
+        // Keep shifted lookups when they have saved more ticks than
+        // this declaration has spent. Mark those visits too so a
+        // later miss always takes the ordinary path.
         std::mem::replace(&mut n.infer_seen, 1) == 0
+            && self.sh_saved <= self.work() - self.decl_work0
     }
 
     /// The entries of `env` that term `t` reads, as one id per declaration
