@@ -1604,7 +1604,11 @@ def nat_collision_vector(good):
         return w.ex(natVal=str(n))
     def op(name):
         n = w.name(name, pre=1)
-        w.axiom(n, w.pi(x, nat, w.pi(x, nat, nat)))
+        # Native Nat operations require safe definitions. Use the same
+        # well-typed placeholder body as good_natop_add_plain.
+        ty = w.pi(x, nat, w.pi(x, nat, nat))
+        body = w.lam(x, nat, w.lam(x, nat, w.bvar(1)))
+        w.defn(n, ty, body, h={"regular": 1})
         c = w.const(n)
         return lambda a, b: w.app(w.app(c, a), b)
     def mix(d):
