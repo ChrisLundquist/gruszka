@@ -794,7 +794,7 @@ pub const P_INTERN_CALLS: usize = P_BASE + 51;
 pub const P_NAMES_LIST: [&str; 52] = [
     "vmap", "env_map", "infer_cache", "infer_u", "uenv_map", "cll_memo", "lsub_memo", "ll_map", "ls_map", "ll_term_map",
     "eq_cache", "fail_cache", "same_no", "term_memo", "unfold_memo", "lam_var", "var_slots", "shash_memo", "proj_map", "nat_map",
-    "uses0_memo", "uses_main", "lp_ok", "prop_pos", "canon_memo", "eqp", "block_roots", "prop_ind", "cases", "matchers",
+    "uses0_memo", "uses_main", "lp_ok", "prop_pos", "-", "eqp", "block_roots", "prop_ind", "cases", "matchers",
     "lp_list_map", "-", "-", "-", "-", "-", "-", "-", "-", "-",
     "spines(neu)", "frames", "pdm(direct)", "cdm(direct)", "udm(direct)", "ktab(direct)", "stab(direct)", "VALUES MADE", "levels", "names",
     "spines grow (moved)", "intern calls",
@@ -1420,11 +1420,6 @@ pub struct Worker {
     /// node budget of one structural comparison (SK_SAME_FUEL)
     same_fuel: u32,
     shash_memo: CMap<V, u64, 17>,
-    /// SK_PROBE=1: milestone 5 counters (no behaviour change)
-    /// SK_P1 (proposal 1, canonical first-order thunks): 0 off, 1 constant
-    /// applications whose arguments are all atomic, 2 any arguments within
-    /// SK_P1_CAP nodes; SK_P1_CLOSED=1 also for closed terms
-    canon_memo: CMap<(u32, u32, u32), V, 24>,
     /// direct-mapped canonical-application memo: (term, env, ls, generation, value)
     cdm: Vec<[u32; 5]>,
     /// slot masks of the direct-mapped tables, sized per session (`dm_shift`)
@@ -1464,8 +1459,6 @@ pub struct Worker {
     tdm: Vec<[u32; 8]>,
     /// on for the declaration (not in inductive groups or the quotient)
     p1_active: bool,
-    p1_left: u32,
-    p1_nest: u32,
     p2_on: bool,
     p2_unfolds0: u64,
     nm: names::Names,
@@ -1773,7 +1766,6 @@ struct Stash {
     /// contents are one value: shared thunks and memos, one copy kept)
     big_map: CMap<u64, V, 19>,
     prop_ind: CMap<u32, bool, 27>,
-    canon_memo: CMap<(u32, u32, u32), V, 24>,
     stab: Vec<u64>,
     ctab: Vec<u64>,
     wlit_bytes: usize,
@@ -1782,7 +1774,7 @@ struct Stash {
 
 macro_rules! sess_tables {
     ($m:ident) => {
-        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, senv, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, canon_memo, stab, ctab, wlit_bytes, uenv_next)
+        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, senv, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, stab, ctab, wlit_bytes, uenv_next)
     };
 }
 
@@ -1904,7 +1896,6 @@ impl Worker {
             same_fuel: 4096,
 
             shash_memo: Default::default(),
-            canon_memo: Default::default(),
             cdm: vec![[0; 5]; 1usize << (CDM_BITS as i32 + DM_MAX)],
             dmm: DmMasks::for_shift(dm_shift(shared.active.load(Ordering::Relaxed))),
             ifr: vec![[0; 6]; 1usize << (IFR_BITS as i32 + DM_MAX)],
@@ -1923,8 +1914,6 @@ impl Worker {
             proj_seen: FxHashSet::default(),
             tdm: vec![[0; 8]; (dm_bits(2) + 1) << DM_MAX],
             p1_active: false,
-            p1_left: 0,
-            p1_nest: 0,
             p2_on: false,
             p2_unfolds0: 0,
             nm: names::Names::default(),
@@ -2141,7 +2130,6 @@ impl Worker {
             + mb(&self.nat_map)
             + mb(&self.big_map)
             + mb(&self.prop_ind)
-            + mb(&self.canon_memo)
             + sb(&self.fused)
     }
 
@@ -2175,7 +2163,7 @@ impl Worker {
                     + h(&o.lam_var) + h(&o.var_slots) + h(&o.shash_memo) + h(&o.term_memo) + h(&o.infer_cache)
                     + h(&o.infer_u) + h(&o.unfold_memo) + h(&o.uenv_map) + h(&o.eq_cache)
                     + h(&o.uses0_memo) + h(&o.block_roots) + h(&o.vmap) + h(&o.env_map) + h(&o.proj_map)
-                    + h(&o.nat_map) + h(&o.big_map) + h(&o.prop_ind) + h(&o.canon_memo)
+                    + h(&o.nat_map) + h(&o.big_map) + h(&o.prop_ind)
             }};
         }
         let sess = sess!(self) + h(&self.wide_blk) + v(&self.undo) + v(&self.argstack);
@@ -2364,7 +2352,6 @@ impl Worker {
         clear_map!(self.nat_map);
         clear_map!(self.big_map);
         clear_map!(self.prop_ind);
-        clear_map!(self.canon_memo);
         clear_map!(self.wide_blk);
     }
 
@@ -2522,7 +2509,6 @@ impl Worker {
         self.known_miss0 = self.stats.known_miss;
         self.walk_wasted = 0;
         self.p1_active = false;
-        self.p1_nest = 0;
         if self.p2_on {
         }
         if self.nm.dirty {
@@ -4371,60 +4357,48 @@ impl Worker {
             // the canonical-application memo probed inline (see canon_app)
             let e2 = if n.rng == 0 { EMPTY } else { env };
             let i = Self::term_slot(t, ls, self.dmm.cdm);
+            cn!(P_CDM);
             let e = self.cdm[i];
             if e[0] == t && e[2] == ls && e[3] == self.cgen
                 && (e[1] == e2 || self.same_used_entries(t, e[1], e2))
             {
                 return Ok(e[4]);
             }
-            // milestone 23: canon_app does not probe the slot again
-            return self.thunk_nv(t, env, ls, i);
+            return self.thunk_app(t, e2, ls, i);
         }
-        self.thunk_nv(t, env, ls, usize::MAX)
-    }
-    /// `cdm_slot`: the canonical-application slot `thunk` probed and missed
-    /// (usize::MAX: not probed).
-    #[inline(never)]
-    fn thunk_nv(&mut self, t: u32, env: u32, ls: u32, cdm_slot: usize) -> R<V> {
-        let nd = self.node(t);
-        match nd.kind {
-            // leaves and binders: eval is eval_node (no loop, no recursion)
-            BVAR => self.env_get(env, nd.a),
+        match k {
             SORT | CONST | NAT | STR => self.eval_node(t, env, ls),
-            k if is_lam(k) || is_pi(k) => self.eval_node(t, env, ls),
-            _ => {
-                if self.p1_active && nd.kind == APP {
-                    if let Some(v) = self.canon_app(t, env, ls, cdm_slot)? {
-                        return Ok(v);
-                    }
-                } else if self.p1_active && self.tk(t) == APP {
-                    if self.p1_nest == 0 {
-                        self.p1_left = 16;
-                    }
-                    self.p1_nest += 1;
-                    let r = self.thunk_canon(t, env, ls);
-                    self.p1_nest -= 1;
-                    if let Some(v) = r? {
-                        return Ok(v);
-                    }
-                }
-                let env = self.prune(t, env);
-                #[cfg(feature = "cnt")]
-                {
-                    let mut f = t;
-                    while self.tk(f) == APP { f = self.ta(f); }
-                    let hk = self.tk(f) as usize;
-                    let extra = if self.tk(f) == BVAR {
-                        match self.env_get(env, self.ta(f)).map(|x| self.val(x)) {
-                            Ok(Val::Thunk { .. }) => 1, Ok(Val::Clo { .. } | Val::CloI { .. }) => 2, Ok(Val::Neu { .. }) => 3, _ => 4,
-                        }
-                    } else { 0 };
-                    let i = (self.tk(t) as usize) * 64 + hk * 5 + extra;
-                    THUNK_KINDS[i.min(1023)].fetch_add(1, Ordering::Relaxed);
-                }
-                self.intern(Val::Thunk { term: t, env, ls })
-            }
+            _ if is_lam(k) || is_pi(k) => self.eval_node(t, env, ls),
+            _ => self.lazy_term(t, env, ls),
         }
+    }
+
+    /// The application slot has already been probed, and a closed term
+    /// has the empty environment. Keep the recursive call out of line.
+    #[inline(never)]
+    fn thunk_app(&mut self, t: u32, env: u32, ls: u32, slot: usize) -> R<V> {
+        match self.canon_app(t, env, ls, slot)? {
+            Some(v) => Ok(v),
+            None => self.lazy_term(t, env, ls),
+        }
+    }
+
+    fn lazy_term(&mut self, t: u32, env: u32, ls: u32) -> R<V> {
+        let env = self.prune(t, env);
+        #[cfg(feature = "cnt")]
+        {
+            let mut f = t;
+            while self.tk(f) == APP { f = self.ta(f); }
+            let hk = self.tk(f) as usize;
+            let extra = if self.tk(f) == BVAR {
+                match self.env_get(env, self.ta(f)).map(|x| self.val(x)) {
+                    Ok(Val::Thunk { .. }) => 1, Ok(Val::Clo { .. } | Val::CloI { .. }) => 2, Ok(Val::Neu { .. }) => 3, _ => 4,
+                }
+            } else { 0 };
+            let i = (self.tk(t) as usize) * 64 + hk * 5 + extra;
+            THUNK_KINDS[i.min(1023)].fetch_add(1, Ordering::Relaxed);
+        }
+        self.intern(Val::Thunk { term: t, env, ls })
     }
 
     /// Milestone 11: an application whose head is a visible constant or a
@@ -4435,8 +4409,7 @@ impl Worker {
     /// through different bodies or environments become one value, as in a
     /// call-by-value kernel. Any doubt (a constant not visible, a loose
     /// variable, a head that is not neutral) leaves the lazy thunk.
-    fn canon_app(&mut self, t: u32, env: u32, ls: u32, cdm_slot: usize) -> R<Option<V>> {
-        let env = if self.trng(t) == 0 { EMPTY } else { env };
+    fn canon_app(&mut self, t: u32, env: u32, ls: u32, slot: usize) -> R<Option<V>> {
         #[cfg(feature = "cnt")]
         {
             THUNK_KINDS[1000].fetch_add(1, Ordering::Relaxed);
@@ -4444,22 +4417,6 @@ impl Worker {
             if env == EMPTY && ls == 0 { THUNK_KINDS[1002].fetch_add(1, Ordering::Relaxed); }
             if t >= self.mlen { THUNK_KINDS[1003].fetch_add(1, Ordering::Relaxed); }
         }
-        let slot = if cdm_slot != usize::MAX {
-            // probed by `thunk` with this key (prune bit 4 off there), a miss
-            cdm_slot
-        } else {
-            let i = Self::term_slot(t, ls, self.dmm.cdm);
-            cn!(P_CDM);
-            let e = self.cdm[i];
-            if e[0] == t && e[2] == ls && e[3] == self.cgen
-                && (e[1] == env || self.same_used_entries(t, e[1], env))
-            {
-                #[cfg(feature = "cnt")]
-                THUNK_KINDS[1004].fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(e[4]));
-            }
-            i
-        };
         // milestone 45: each argument is made canonical inside this call,
         // one Rust frame chain per level and no tick: CFSG's RG.chars (a
         // 913 K-element list literal) overflowed a 64 MiB stack here (an
@@ -4593,84 +4550,6 @@ impl Worker {
             *arg = av;
         }
         let v = self.neu(head, sp0, xs)?;
-        Ok(Some(v))
-    }
-
-    /// Proposal 1: an application of a constant made the neutral value it
-    /// evaluates to (no reduction: eval of such a term is exactly this), its
-    /// arguments thunked in turn, so the same substituted term under two
-    /// environments is one value. Declines to (the lazy thunk is made) when
-    /// a constant is unknown or not visible yet, or a variable is loose, so
-    /// no error happens earlier than it would.
-    fn thunk_canon(&mut self, t: u32, env: u32, ls: u32) -> R<Option<V>> {
-        if self.p1_left == 0 || self.trng(t) == 0 {
-            return Ok(None);
-        }
-        let mut f = t;
-        while self.tk(f) == APP {
-            let a = self.tb(f);
-            match self.tk(a) {
-                BVAR => {
-                    if self.env_get(env, self.ta(a)).is_err() {
-                        return Ok(None);
-                    }
-                }
-                CONST => {
-                    let r = self.row_of(self.ta(a));
-                    if r == NONE || !self.visible(r) {
-                        return Ok(None);
-                    }
-                }
-                SORT | NAT | STR => {}
-                _ => {}
-            }
-            f = self.ta(f);
-        }
-        let mkey = (t, if self.trng(t) == 0 { EMPTY } else { env }, ls);
-        if let Some(&v) = self.canon_memo.get(&mkey) {
-            return Ok(Some(v));
-        }
-        let (head, sp0) = match self.tk(f) {
-            CONST => {
-                let row = self.row_of(self.ta(f));
-                if row == NONE || !self.visible(row) {
-                    return Ok(None);
-                }
-                (Head::Const(row, self.const_ll(f, ls)), EMPTY)
-            }
-            BVAR => {
-                let Ok(x) = self.env_get(env, self.ta(f)) else { return Ok(None) };
-                match self.val(x) {
-                    Val::Neu { head, spine } => (head, spine),
-                    _ => return Ok(None),
-                }
-            }
-            _ => return Ok(None),
-        };
-        self.p1_left -= 1;
-        let base = self.argstack.len();
-        let mut g = t;
-        while self.tk(g) == APP {
-            self.argstack.push(self.tb(g));
-            g = self.ta(g);
-        }
-        let n = self.argstack.len() - base;
-        let mut xs = ArgVec::new();
-        for j in (0..n).rev() {
-            let a = self.argstack[base + j];
-            let av = match self.thunk(a, env, ls) {
-                Ok(x) => x,
-                Err(e) => {
-                    self.argstack.truncate(base);
-                    return Err(e);
-                }
-            };
-            xs.push(av);
-        }
-        self.argstack.truncate(base);
-        let v = self.neu(head, sp0, &xs)?;
-        self.canon_memo.insert(mkey, v);
-        self.ulog(Undo::Canon(mkey));
         Ok(Some(v))
     }
 

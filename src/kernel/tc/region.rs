@@ -66,7 +66,6 @@ pub(super) enum Undo {
     LamVar((u32, u32, u32)),
     VarSlot(u64),
     Shash(V),
-    Canon((u32, u32, u32)),
     NmOfVal(V),
     NmOfTerm((u64, u64)),
     NmInfer(u64),
@@ -1040,7 +1039,6 @@ impl Worker {
                 Undo::LamVar(k) if !self.lam_var.contains_key(k) => continue,
                 Undo::VarSlot(k) if !self.var_slots.contains_key(k) => continue,
                 Undo::Shash(v) if !self.shash_memo.contains_key(v) => continue,
-                Undo::Canon(k) if !self.canon_memo.contains_key(k) => continue,
                 Undo::NmOfVal(v) if !self.nm.of_val.contains_key(v) => continue,
                 Undo::NmOfTerm(k) if !self.nm.of_term.contains_key(k) => continue,
                 Undo::NmInfer(k) if !self.nm.infer.contains_key(k) => continue,
@@ -1052,7 +1050,6 @@ impl Worker {
                 Undo::LamVar(k) => self.de(r, k.1) || self.lam_var.get(k).is_some_and(|&x| self.dv(r, x)),
                 Undo::VarSlot(k) => self.var_slots.get(k).is_some_and(|&x| self.dv(r, x)),
                 Undo::Shash(v) => self.dv(r, *v),
-                Undo::Canon(k) => self.de(r, k.1) || self.canon_memo.get(k).is_some_and(|&x| self.dv(r, x)),
                 Undo::NmOfVal(v) => self.dv(r, *v),
                 Undo::NmOfTerm(k) => self.de(r, k.0 as u32),
                 Undo::NmInfer(k) => self.nm.infer.get(k).is_some_and(|x| self.dv(r, x.0)),
@@ -1092,9 +1089,6 @@ impl Worker {
                 }
                 Undo::Shash(v) => {
                     self.shash_memo.remove(&v);
-                }
-                Undo::Canon(k) => {
-                    self.canon_memo.remove(&k);
                 }
                 Undo::NmOfVal(v) => {
                     self.nm.of_val.remove(&v);
@@ -1628,11 +1622,6 @@ impl Worker {
                 bad("shash_memo");
             }
         }
-        for (k, &x) in self.canon_memo.iter() {
-            if de(k.1) || dv(x) {
-                bad("canon_memo");
-            }
-        }
         for &v in self.nm.of_val.keys() {
             if dv(v) {
                 bad("names of values");
@@ -1792,6 +1781,41 @@ fn last_rollback_epoch_keeps_regions() {
     region(&mut w);
     assert_eq!(w.reg_epoch, u32::MAX, "no wrap to epoch 0");
     assert!(w.vals.len() > n, "kept");
+}
+
+#[test]
+fn application_thunks_respect_the_current_binding() {
+    let mut w = rollback_worker();
+    let z = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
+    let app = w.blk.base + w.blk.len() as u32;
+    w.blk.push(APP, z, z, 0, 1, 1);
+    let ty = w.intern(Val::Sort(ZERO)).unwrap();
+    let x = w.open_var(ty).unwrap();
+    let y = w.open_var(ty).unwrap();
+    let ex = w.push_env(x, EMPTY);
+    let ey = w.push_env(y, EMPTY);
+    let i = Worker::term_slot(app, 0, w.dmm.cdm);
+    // Outside ordinary declarations the canonical path is disabled.
+    assert!(!w.p1_active);
+    let lazy = w.thunk(app, ex, 0).unwrap();
+    assert!(matches!(w.val(lazy), Val::Thunk { term, .. } if term == app));
+    w.p1_active = true;
+    let vx = w.thunk(app, ex, 0).unwrap();
+    let vy = w.thunk(app, ey, 0).unwrap();
+    assert_ne!(vx, vy);
+    for (v, a) in [(vx, x), (vy, y)] {
+        let Val::Neu { spine, .. } = w.val(v) else { panic!("expected neutral application") };
+        assert_eq!(w.sp.args(spine), &[a]);
+    }
+    assert_eq!(w.cdm[i], [app, ey, 0, w.cgen, vy]);
+
+    // With no neutral head the same term must remain a delayed value.
+    let e = w.push_env(ty, EMPTY);
+    let lazy = w.thunk(app, e, 0).unwrap();
+    assert!(matches!(w.val(lazy), Val::Thunk { term, env, ls: 0 } if term == app && env == e));
+    assert_eq!(w.cdm[i], [app, ey, 0, w.cgen, vy]);
+    w.close_var(y, 1);
+    w.close_var(x, 0);
 }
 
 #[test]
