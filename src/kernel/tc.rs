@@ -1436,12 +1436,10 @@ pub struct Worker {
     ifr: Vec<[u32; 6]>,
     /// perf/rpylean-gap: check-mode inferences by signature and used
     /// entries (`sh_get`): [tag, generation, u, ls, lp, term, lowest
-    /// variable with the inference's ticks and SH_BIG, type]
+    /// variable, type]
     shr: Vec<[u32; 8]>,
     /// nodes the current shape walk may still compute
     sh_left: u32,
-    /// the walk ended for lack of them, at a node that matched
-    sh_over: bool,
     /// `eq_sh`'s subterms still to walk: (stored, new, cut)
     sh_todo: Vec<(u32, u32, u32)>,
     /// knobs: the branch of infer_full that missed (0 all, 1 used, 2 other)
@@ -1910,7 +1908,6 @@ impl Worker {
             ifr: vec![[0; 6]; 1usize << (IFR_BITS as i32 + DM_MAX)],
             shr: vec![[0; 8]; if sh_budget() != 0 { 1usize << (SHR_BITS as i32 + DM_MAX) } else { 1 }],
             sh_left: 0,
-            sh_over: false,
             sh_todo: Vec::new(),
             sh_branch: 0,
             sh_key: (0, 0),
@@ -7447,8 +7444,7 @@ impl Worker {
     /// substitution and the level-parameter list it keys `shr`. A hit is
     /// used only after the stored term is checked to be this one shifted
     /// (`eq_sh`): the same `u` then means the same values at the same
-    /// variables, so the two denote one term. A stored term known to be
-    /// too big for that walk (SH_BIG) is not walked.
+    /// variables, so the two denote one term.
     #[inline(never)]
     fn sh_get(&mut self, t: u32, u: u32, ls: u32) -> Option<V> {
         let r = self.trng(t);
@@ -7462,24 +7458,12 @@ impl Worker {
             return None;
         }
         if KNOBS { SHK[3].fetch_add(1, Ordering::Relaxed); }
-        if e[6] & SH_BIG != 0 {
-            // more nodes than a walk has (below): every walk against it
-            // ends as that one did. It keeps its slot (SH_KEEP)
-            self.sh_key.1 = SH_KEEP;
-            return None;
-        }
-        self.sh_over = false;
         self.sh_left = 4 * sh_budget();
         let ok = sh_noverify() || self.eq_sh(e[5], t, 0, lo as i64 - (e[6] & 63) as i64);
         self.sh_spent += (4 * sh_budget() - self.sh_left) as u64;
         if KNOBS { SHK[6].fetch_add((4 * sh_budget() - self.sh_left) as u64, Ordering::Relaxed); }
         if !ok || sh_nohit() {
             if KNOBS && !ok { SHK[7].fetch_add(1, Ordering::Relaxed); }
-            if self.sh_over {
-                // the walk's nodes all matched and one more was there: this
-                // term has them too, and is stored as too big (`sh_put`)
-                self.sh_key.1 |= SH_BIG;
-            }
             return None;
         }
         if KNOBS { SHK[4].fetch_add(1, Ordering::Relaxed); }
@@ -7488,14 +7472,10 @@ impl Worker {
     }
     /// The type `v` of `t` (check mode, used-entries id `u`) into `shr`.
     #[inline(never)]
-    /// (`sh_get` of the same call made `sh_key`, with SH_BIG when it found
-    /// the term too big to verify against; the inference between changes
-    /// no field it reads: it is the call's own)
+    /// (`sh_get` of the same call made `sh_key`; the inference between
+    /// changes no field it reads: it is the call's own)
     fn sh_put(&mut self, t: u32, u: u32, ls: u32, v: V, (key, lo): (u64, u32), ticks: u32) {
-        if lo == SH_KEEP {
-            return;
-        }
-        let x = lo | ticks.min((1 << 25) - 1) << 6;
+        let x = lo | ticks.min((1 << 26) - 1) << 6;
         self.shr[(key >> 20) as usize & self.dmm.shr] = [(key >> 40) as u32, self.cgen, u, ls, self.cur_lp, t, x, v];
     }
     /// A signature of `t` (lowest variable `lo`) that a shifted copy
@@ -7549,11 +7529,7 @@ impl Worker {
                 }
             } else {
                 let nb = self.node(b);
-                if na.kind != nb.kind || nb.rng as i64 != na.rng as i64 + k {
-                    break false;
-                }
-                if left == 0 {
-                    self.sh_over = true;
+                if na.kind != nb.kind || nb.rng as i64 != na.rng as i64 + k || left == 0 {
                     break false;
                 }
                 left -= 1;
@@ -7569,11 +7545,7 @@ impl Worker {
                             }
                         } else if xa.kind == BVAR {
                             let xb = self.node(nb.b);
-                            if xb.kind != BVAR || xb.rng as i64 != xa.rng as i64 + k {
-                                break false;
-                            }
-                            if left == 0 {
-                                self.sh_over = true;
+                            if xb.kind != BVAR || xb.rng as i64 != xa.rng as i64 + k || left == 0 {
                                 break false;
                             }
                             left -= 1;
@@ -12150,15 +12122,6 @@ const SH_IN_DM: bool = false;
 /// cycles -0.2..-3.5%, no step; without the cost model Mathlib cycles were
 /// up to +8%.
 const SH_BUDGET: u32 = 64;
-/// In an entry's word of lowest variable and ticks: the stored term has
-/// more nodes to walk than a verification walks, so none against it
-/// succeeds. Known when a walk ran out at a node that matched: the term
-/// verified has every node the walk matched and that one (a node past
-/// the cut stays past it under the shift), and it is the one stored next.
-const SH_BIG: u32 = 1 << 31;
-/// `sh_key`'s second word when the slot holds such a term: `sh_put`
-/// leaves it there.
-const SH_KEEP: u32 = 1 << 30;
 #[inline(always)]
 fn cntvct() -> u64 {
     #[cfg(target_arch = "aarch64")]
