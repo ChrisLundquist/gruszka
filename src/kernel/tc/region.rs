@@ -976,6 +976,8 @@ impl Worker {
         let mut memos: Vec<(V, Memo)> = Vec::new();
         // entries that name no dead id stay facts; an open parent region
         // must still see them (they may name ids dead for it)
+        // Never keep more entries than the number of objects to replay.
+        let mut promoted = FxHashMap::default();
         let mut keep: Vec<Undo> = Vec::new();
         for u in log.into_iter().rev() {
             let kill = match &u {
@@ -1066,7 +1068,13 @@ impl Worker {
                     self.nat_map.remove(&k);
                 }
                 Undo::BigNat(k) => {
-                    self.big_map.remove(&k);
+                    if let Some(old) = self.big_map.remove(&k)
+                        && k & LIT_KEY_FULL != 0
+                        && promoted.len() < rcp.len()
+                        && self.nat_ref(old).is_some_and(|n| n.bits() > 8 * MEMO_LIT_BYTES)
+                    {
+                        promoted.insert(old, k);
+                    }
                 }
                 Undo::Eq(pk) => {
                     self.eq_cache.remove(&pk);
@@ -1247,7 +1255,7 @@ impl Worker {
                 Rcp::LitAt(..) => unreachable!(),
                 Rcp::Lit(old, l) => {
                     let n = match l {
-                        LitVal::Nat(n) => self.mk_nat(n),
+                        LitVal::Nat(n) => self.mk_nat_replayed(n, promoted.get(&old).copied()),
                         LitVal::Str(s) => {
                             let i = self.env.lits.len() as u32 + self.wlits.len() as u32;
                             self.wlits.push(LitVal::Str(s));
@@ -1743,10 +1751,55 @@ fn used_entry_ids_do_not_wrap() {
     assert_eq!(w.uenv_next, u32::MAX);
 }
 
+#[test]
+fn promoted_nat_keys_survive_nested_reconstruction() {
+    let mut w = rollback_worker();
+    w.mk_nat(BigUint::one()).unwrap();
+    w.big_share = true;
+    let a = BigUint::one() << 150000usize;
+    let b = &a + (BigUint::one() << 99usize);
+    assert_eq!(lit_key(&a), lit_key(&b));
+    assert_ne!(lit_key_full(&a), lit_key_full(&b));
+    let anchor = w.mk_nat(a.clone()).unwrap();
+    let outer = w.reg_open_marks();
+    let first = w.mk_nat(BigUint::from(231u32)).unwrap();
+    let inner = w.reg_open_marks();
+    let second = w.mk_nat(BigUint::from(232u32)).unwrap();
+    let original = w.mk_nat(b.clone()).unwrap();
+    assert_eq!(w.big_map.get(&lit_key(&b)), Some(&NONE));
+    let recipe = w.reg_reach(&inner, original, 16).unwrap();
+    let next = w.reg_cut(&inner, recipe, original).unwrap();
+    assert_eq!(next, second);
+    assert_eq!(w.big_map.get(&lit_key_full(&b)), Some(&next));
+    let recipe = w.reg_reach(&outer, next, 16).unwrap();
+    let moved = w.reg_cut(&outer, recipe, next).unwrap();
+    assert_eq!(moved, first);
+    assert_eq!(w.nat_ref(moved), Some(&b));
+    assert_eq!(w.mk_nat(b).unwrap(), moved);
+    assert_eq!(w.mk_nat(a).unwrap(), anchor);
+    assert_ne!(moved, anchor);
+
+    // Only the survivor is in the recipe. The later, discarded literal
+    // fills the one-entry table first, so the survivor needs a fresh key.
+    let mark = w.reg_open_marks();
+    let survivor = (BigUint::one() << 150000usize) + (BigUint::one() << 233usize);
+    let discarded = &survivor + (BigUint::one() << 117usize);
+    assert_eq!(lit_key(&survivor), lit_key(&discarded));
+    assert_ne!(lit_key_full(&survivor), lit_key_full(&discarded));
+    let original = w.mk_nat(survivor.clone()).unwrap();
+    let _ = w.mk_nat(discarded.clone()).unwrap();
+    let recipe = w.reg_reach(&mark, original, 16).unwrap();
+    assert_eq!(recipe.len(), 1);
+    let live = w.reg_cut(&mark, recipe, original).unwrap();
+    assert_eq!(w.nat_ref(live), Some(&survivor));
+    assert_eq!(w.mk_nat(survivor).unwrap(), live);
+    assert_ne!(w.mk_nat(discarded).unwrap(), live);
+}
+
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 8 workers), even when
+    // worker its own pair of block arenas (room for 9 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
@@ -1755,7 +1808,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 8).unwrap();
+        region().layout(env.main.len(), 9).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));

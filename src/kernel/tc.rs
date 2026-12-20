@@ -3927,6 +3927,12 @@ impl Worker {
         Ok(f)
     }
     pub fn mk_nat(&mut self, n: BigUint) -> R<V> {
+        self.mk_nat_replayed(n, None)
+    }
+
+    // Only a full key removed for this exact value can be reused.
+    // The ordinary sampled lookup and digit equality check still apply.
+    fn mk_nat_replayed(&mut self, n: BigUint, full: Option<u64>) -> R<V> {
         let small = n.to_u64();
         if let Some(k) = small {
             if let Some(&v) = self.nat_map.get(&k) {
@@ -3957,7 +3963,13 @@ impl Worker {
             bk = sk;
             match self.big_map.get(&sk) {
                 Some(&v) if v == NONE => {
-                    bk = lit_key_full(&n);
+                    bk = match full {
+                        Some(key) => {
+                            debug_assert_eq!(key, lit_key_full(&n));
+                            key
+                        }
+                        None => lit_key_full(&n),
+                    };
                     if let Some(&w) = self.big_map.get(&bk) {
                         if self.nat_ref(w) == Some(&n) {
                             self.lit_hit_bytes += (n.bits() / 8) as usize;
