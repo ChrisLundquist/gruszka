@@ -13,3 +13,4 @@ Each `good_expected_*.ndjson` and `bad_expected_*.ndjson` pair consists of small
 | `lambda_head` | The function being applied is itself a lambda. Its inferred function type requires a different domain for the argument. |
 | `dependent_codomain` | The result type depends on a different value from the one passed to the outer function. |
 | `type_alias` | The domain alias unfolds to `B` when `T` is required. The good version unfolds to `T`. |
+| `capture_64` | A lambda passed to `k : (B → T) → T` reads its 64th enclosing variable, just beyond the first mask word. That outermost variable has type `T` in the good case and `B` in the bad case. |

@@ -7865,7 +7865,7 @@ impl Worker {
                                         return reject("function expected");
                                     }
                                     let av = self.thunk(a, env, ls)?;
-                                    if check && is_lam(self.tk(a)) && !self.deep_zone {
+                                    if check && self.check_lambda_arg(a) {
                                         let dom = self.bind_dom(w)?;
                                         self.check_against(a, env, ls, dom)?;
                                     } else if check {
@@ -7881,7 +7881,7 @@ impl Worker {
                             }
                         }
                     };
-                    if check && is_lam(self.tk(a)) && !self.deep_zone {
+                    if check && self.check_lambda_arg(a) {
                         let dom = self.thunk(self.ta(pt), pe, pls)?;
                         self.check_against(a, env, ls, dom)?;
                     } else if check {
@@ -11797,6 +11797,15 @@ impl Worker {
                 self.shared.checked.put(t, row as u64 + 1);
             }
         }
+    }
+
+    /// Wide lambdas can be reused by name in checked inference. Opening
+    /// the binder first puts its fresh variable in the body's cache key
+    /// and can duplicate the work of checking the whole lambda.
+    #[inline(always)]
+    fn check_lambda_arg(&mut self, t: u32) -> bool {
+        let n = self.node(t);
+        is_lam(n.kind) && !self.deep_zone && (n.rng <= 63 || !self.p2())
     }
 
     /// Open one binder against its expected type. Infer the body through
