@@ -175,8 +175,14 @@ CFSG certificates) needed memory in proportion to its computation:
 286 GB for one of them, then "a worker table is full". Milestone 36
 reclaims values inside a declaration. Once the session's arena holds
 2^22 values (or its big literals 64 MiB), every `whnf` that misses its
-memo opens a *region*: the
-lengths of the value, environment, spine and literal tables are noted,
+memo opens a *region*. It can open earlier when there are at least as
+many environment rows as values. The earlier trigger waits for a session
+budget of new values since the enclosing region opened, or since the
+session started if there is no enclosing region. The ordinary limits
+still apply at every nesting depth.
+
+At entry the lengths of the value, environment, spine and literal tables
+are noted,
 and every write that could keep an id made inside the region past the
 call is logged: a memo of an older value, an entry of a session map
 (equalities, inference, used-entry ids, variable slots, names of values
