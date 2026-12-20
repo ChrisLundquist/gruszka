@@ -1313,6 +1313,10 @@ pub struct Worker {
     /// may race the arguments of a common regular head against unfolding
     /// in a round of R)
     r_loop: bool,
+    /// the pair whose arguments lazy delta's own loop was comparing when a
+    /// stop ended it (`delta_step0`): there the round of R that resumes is
+    /// that comparison again (`race`)
+    r_args_at: (V, V),
     /// races of arguments against unfolding open (`args_race`): none starts
     /// inside another
     rr_open: u32,
@@ -1878,6 +1882,7 @@ impl Worker {
             att_deep: false,
             att_deep_ended: false,
             r_loop: false,
+            r_args_at: (NONE, NONE),
             rr_open: 0,
             dead_need: 0,
             dead_depth: 0,
@@ -9749,9 +9754,8 @@ impl Worker {
     /// permutations compared element by element in every round). A
     /// strategy applies only where it is not R's own order: K under a
     /// common head, M while both sides can step (with one side stuck, M's
-    /// steps are R's); at the top of a comparison, K left alone on one
-    /// pair of arguments that R compares first itself ends the race
-    /// (`k_is_r`).
+    /// steps are R's); at the top of a comparison, K left alone on the
+    /// arguments R itself stopped in ends the race (`r_args_at`).
     ///
     /// A comparison inside a round races too, under the round's stop
     /// (RACE_NEST), when that stop leaves its round 0 the whole of B0. On
@@ -9789,6 +9793,7 @@ impl Worker {
             return self.lazy_delta_r(a, b, &mut st);
         }
         self.att_deep_ended = false;
+        self.r_args_at = (NONE, NONE);
         if let Some(r) = self.attempt(Att::Round0, self.race_b0, |s| s.lazy_delta_r(a, b, &mut st))? {
             self.att_won(Att::Round0);
             return Ok(r);
@@ -9834,9 +9839,15 @@ impl Worker {
             }
         }
         while k_on || m_on || self.n_live() {
-            // K alone is left and its round would be R's own next step
-            // (`k_is_r`): nothing races R
-            if k_on && !m_on && !nested && !self.n_live() && self.k_is_r(a, b, (st.0, st.1)) {
+            // K alone is left on the comparison R itself stopped in: the
+            // arguments of the race's own pair, at most one of them
+            // differing (K's round is then that one comparison, started
+            // over in every round). Nothing races R (Arena's
+            // short-circuit-and-bad, `true && eqA .. = true && Nat.beq p
+            // q`: 4.05 M ticks, 2.27 M of them repeated, where R alone
+            // takes 2.19 M). Only at the top of a comparison: inside
+            // another attempt K has one round
+            if k_on && !m_on && !nested && !self.n_live() && (st.0, st.1) == (a, b) && self.r_args_at == (a, b) && !matches!(self.arg_diff(a, b), Diff::Many) {
                 break;
             }
             budget = budget.saturating_mul(2).min(RACE_MAX);
@@ -10062,40 +10073,7 @@ impl Worker {
     /// Does K apply: a common head with as many arguments on both sides,
     /// no projection among them, not already found to differ.
     fn k_applies(&mut self, a: V, b: V) -> bool {
-        let (Some((ra, _, sa)), Some((rb, _, sb))) = (self.const_head(a), self.const_head(b)) else { return false };
-        sa != EMPTY
-            && sb != EMPTY
-            && self.canon_of_row(ra) == self.canon_of_row(rb)
-            && self.sp.len(sa) == self.sp.len(sb)
-            && !self.spine_has_proj(sa)
-            && !self.spine_has_proj(sb)
-            && !self.args_no(a, b)
-    }
-
-    /// Is K's round at this pair R's own next step? R still at the race's
-    /// pair, under a common regular head, compares the arguments to the
-    /// end before it unfolds (`delta_step0`), and with at most one pair of
-    /// arguments that differ as values K's round is that one comparison
-    /// (under its share first, then again in full). Once M is out such a
-    /// race is K against R on the same comparison: K decides nothing R
-    /// does not, and, never out before the pair is decided, keeps both on
-    /// budgets, each round starting the comparison over (Arena's
-    /// short-circuit-and-bad, `true && eqA .. = true && Nat.beq p q`:
-    /// 4.05 M ticks, 2.27 M of them repeated, where R alone takes 2.19 M).
-    /// A Nat operation is not R's order (R computes it), nor a pair of
-    /// successors. Only at the top of a comparison: inside another attempt
-    /// K has one round, and what R does under the enclosing stop depends
-    /// on whose round that is (`rr_here`).
-    fn k_is_r(&mut self, a: V, b: V, r: (V, V)) -> bool {
-        if r != (a, b) {
-            return false;
-        }
-        let (Some((ra, ha)), Some((rb, _))) = (self.delta_info(a), self.delta_info(b)) else { return false };
-        if ra != rb || !matches!(ha, Hint::Regular(_)) || self.nat_fold_head(a) || self.succ_like(a) || self.succ_like(b) {
-            return false;
-        }
-        let (sa, sb) = (self.const_head(a).unwrap().2, self.const_head(b).unwrap().2);
-        self.sp.args(sa).iter().zip(self.sp.args(sb)).filter(|(x, y)| x != y).count() <= 1
+        self.same_shape(a, b) && self.const_head(a).unwrap().2 != EMPTY && !self.args_no(a, b)
     }
 
     /// Strategy K: every differing argument pair from the last first under
@@ -10174,50 +10152,56 @@ impl Worker {
         Ok(Some(self.whnf_core_c(u, true)?))
     }
 
-    /// In how many argument positions do two applications of the same
-    /// operation differ (as values)? 0: not the same operation.
-    fn m_differ(&self, w: V, y: V) -> usize {
-        if !self.m_same_op(w, y) {
-            return 0;
-        }
-        let (sw, sy) = (self.const_head(w).unwrap().2, self.const_head(y).unwrap().2);
-        if sw == EMPTY {
-            return 0;
-        }
-        self.sp.args(sw).iter().zip(self.sp.args(sy)).filter(|(a, b)| a != b).count()
+    /// One head applied to as many arguments on both sides, no projection
+    /// among them (the shape of congruence, K's and M's).
+    fn same_shape(&self, a: V, b: V) -> bool {
+        let (Some((ra, _, sa)), Some((rb, _, sb))) = (self.const_head(a), self.const_head(b)) else { return false };
+        self.canon_of_row(ra) == self.canon_of_row(rb) && self.sp.len(sa) == self.sp.len(sb) && !self.spine_has_proj(sa) && !self.spine_has_proj(sb)
     }
 
-    /// Two applications of one constant (equivalent levels) whose
-    /// arguments are the same values but for one position: that pair,
-    /// forced. Equal there, the applications are equal.
-    fn m_descend(&mut self, w: V, y: V) -> R<Option<(V, V)>> {
-        if self.m_differ(w, y) != 1 {
-            return Ok(None);
+    /// The argument positions where two applications of one shape differ
+    /// as values (`same_shape`; any other pair: Many).
+    fn arg_diff(&self, a: V, b: V) -> Diff {
+        if !self.same_shape(a, b) {
+            return Diff::Many;
         }
+        let (sa, sb) = (self.const_head(a).unwrap().2, self.const_head(b).unwrap().2);
+        if sa == EMPTY {
+            return Diff::Zero;
+        }
+        let mut one = None;
+        for (i, (x, y)) in self.sp.args(sa).iter().zip(self.sp.args(sb)).enumerate() {
+            if x != y {
+                if one.is_some() {
+                    return Diff::Many;
+                }
+                one = Some(i);
+            }
+        }
+        one.map_or(Diff::Zero, Diff::One)
+    }
+
+    /// Congruence the sufficient way: two applications of one shape at
+    /// equivalent levels whose arguments are the same values but for one
+    /// position are equal when that pair is. The pair, forced.
+    fn m_descend(&mut self, w: V, y: V) -> R<Option<(V, V)>> {
+        let Diff::One(i) = self.arg_diff(w, y) else { return Ok(None) };
         let ((_, lw, sw), (_, ly, sy)) = (self.const_head(w).unwrap(), self.const_head(y).unwrap());
         if !self.levels_equiv(lw, ly)? {
             return Ok(None);
         }
-        let i = self.sp.args(sw).iter().zip(self.sp.args(sy)).position(|(a, b)| a != b).unwrap();
         let (x, z) = (self.sp.args(sw)[i], self.sp.args(sy)[i]);
         Ok(Some((self.force(x)?, self.force(z)?)))
-    }
-
-    /// The same operation applied to as many operands on both sides?
-    fn m_same_op(&self, w: V, y: V) -> bool {
-        let (Some((rw, _, sw)), Some((ry, _, sy))) = (self.const_head(w), self.const_head(y)) else { return false };
-        self.canon_of_row(rw) == self.canon_of_row(ry) && self.sp.len(sw) == self.sp.len(sy) && !self.spine_has_proj(sw) && !self.spine_has_proj(sy)
     }
 
     /// A meeting of two forms under a common head by their arguments, under
     /// M's allowance (doubled when it runs out: None). Some(false): not
     /// the same head, or arguments found different.
     fn m_meet(&mut self, w: V, y: V, allow: &mut u32) -> R<Option<bool>> {
-        let (Some((rw, lw, sw)), Some((ry, _, sy))) = (self.const_head(w), self.const_head(y)) else { return Ok(Some(false)) };
-        if self.canon_of_row(rw) != self.canon_of_row(ry) || self.sp.len(sw) != self.sp.len(sy) || self.spine_has_proj(sw) || self.spine_has_proj(sy) || self.args_no(w, y) {
+        if !self.same_shape(w, y) || self.args_no(w, y) {
             return Ok(Some(false));
         }
-        let ly = self.const_head(y).unwrap().1;
+        let ((rw, lw, sw), (_, ly, sy)) = (self.const_head(w).unwrap(), self.const_head(y).unwrap());
         match self.attempt(Att::Meet, *allow, |s| Ok(s.levels_equiv(lw, ly)? && s.spines_defeq_skip(sw, sy, rw, lw, true)?))? {
             Some(true) => Ok(Some(true)),
             Some(false) => {
@@ -10249,6 +10233,26 @@ impl Worker {
         let mut by_def = false;
         let mut stuck = [false; 2];
         let mut step_allow = [*allow; 2];
+        // congruence the sufficient way (`m_descend`): equal there, the
+        // sides are equal; M goes on at that pair, in place (a comparison
+        // started there would be raced again: Arena's
+        // unfold-before-literal-fallback)
+        macro_rules! descend {
+            ($x:expr, $y:expr) => {{
+                let (x, y) = ($x, $y);
+                if x == y {
+                    return Ok(true);
+                }
+                cur = [x, y];
+                origin = cur;
+                seen = Default::default();
+                recent = Default::default();
+                waits = [false; 2];
+                stuck = [false; 2];
+                by_def = false;
+                continue;
+            }};
+        }
         loop {
             self.tick()?;
             let o = side ^ 1;
@@ -10294,17 +10298,7 @@ impl Worker {
                 if !self.args_no(cur[0], cur[1])
                     && let Some((x, y)) = self.m_descend(cur[0], cur[1])?
                 {
-                    if x == y {
-                        return Ok(true);
-                    }
-                    cur = [x, y];
-                    origin = cur;
-                    seen = Default::default();
-                    recent = Default::default();
-                    waits = [false; 2];
-                    stuck = [false; 2];
-                    by_def = false;
-                    continue;
+                    descend!(x, y);
                 }
                 return Ok(false);
             };
@@ -10330,26 +10324,16 @@ impl Worker {
                     match self.m_meet(cur[0], cur[1], allow)? {
                         Some(true) => return Ok(true),
                         r => {
-                            let differ = self.m_differ(cur[0], cur[1]);
-                            if differ == 1 {
+                            let differ = self.arg_diff(cur[0], cur[1]);
+                            if matches!(differ, Diff::One(_)) {
                                 if r.is_some() {
                                     return Ok(false);
                                 }
                                 if let Some((x, y)) = self.m_descend(cur[0], cur[1])? {
-                                    if x == y {
-                                        return Ok(true);
-                                    }
-                                    cur = [x, y];
-                                    origin = cur;
-                                    seen = Default::default();
-                                    recent = Default::default();
-                                    waits = [false; 2];
-                                    stuck = [false; 2];
-                                    by_def = false;
-                                    continue;
+                                    descend!(x, y);
                                 }
                             }
-                            by_def = by_def || differ >= 2 || self.delta_info(cur[0]).is_none() || self.delta_info(cur[1]).is_none();
+                            by_def = by_def || (matches!(differ, Diff::Many) && self.same_shape(cur[0], cur[1])) || self.delta_info(cur[0]).is_none() || self.delta_info(cur[1]).is_none();
                             if !by_def {
                                 match r {
                                     Some(_) => return Ok(false),
@@ -10616,7 +10600,15 @@ impl Worker {
                             if r_loop && self.race_pair != (a, b) && self.race_pair != (b, a) && self.rr_here() {
                                 return self.args_race(a, b, &args);
                             }
-                            let same = self.args_run(&args)?;
+                            let same = match self.args_run(&args) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    if r_loop {
+                                        self.r_args_at = (a, b);
+                                    }
+                                    return Err(e);
+                                }
+                            };
                             #[cfg(feature = "cnt")]
                             {
                                 let d = self.ticks.wrapping_sub(tk0) as u64;
@@ -12393,6 +12385,13 @@ struct RrMemo {
 }
 /// milestone 62: the arguments of a common regular head (rows, levels,
 /// spines)
+/// Where two applications of one shape differ (`arg_diff`).
+enum Diff {
+    Zero,
+    One(usize),
+    Many,
+}
+
 struct Args {
     ra: u32,
     la: u32,
