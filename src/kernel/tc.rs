@@ -3607,6 +3607,33 @@ impl Worker {
     #[inline(never)]
     fn neu_spine(&mut self, head: Head, base: u32, extra: &[u32]) -> R<V> {
         cn!(970);
+        // Every argument is older than its application. For a binary
+        // application whose youngest argument was just allocated, the
+        // next value slot is both free and a complete index. Probe the
+        // same slot on subsequent requests, regardless of the split
+        // between base and extra. A projection cannot be a value id.
+        let pair = match (self.sp.args(base), extra) {
+            ([], &[x, y]) | (&[x], &[y]) | (&[x, y], []) => Some((x, y)),
+            _ => None,
+        };
+        if let Some((x, y)) = pair {
+            let next = (x.max(y) as usize).saturating_add(1);
+            if next == self.vals.len() {
+                if next >= self.vals.cap() {
+                    return decline(VALS_FULL);
+                }
+                let spine = self.sp.make(base, extra);
+                return self.mk(Val::Neu { head, spine });
+            }
+            // Rollback truncates values or replaces dead ones with
+            // markers. Check the full live value, including both elims.
+            if let Some(Rec { v: Val::Neu { head: h, spine }, .. }) = self.vals.get(next)
+                && *h == head && self.sp.args(*spine) == [x, y]
+            {
+                cn!(971);
+                return Ok(next as V);
+            }
+        }
         cn!(P_SPINE);
         match self.sp.find(&self.vals, head, base, extra) {
             Ok(v) => {

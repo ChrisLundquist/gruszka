@@ -121,8 +121,18 @@ same definition produce equal but separate graphs, and comparing them can
 take as long as running the definition. In Init, that was the difference
 between seconds and divergence.
 
-**Spine table (milestone 56).** Neutral values are hash-consed in one
-open-addressing table per worker, an entry `(tag, value id)`. Its tag is
+**Spine table (milestone 56).** For a neutral with two arguments, the
+first possible value id is one past the larger argument id. If that
+slot is next to be allocated, no earlier value can contain both
+arguments. Store the application there without a table entry. On a
+later lookup, check the complete head and both ordered arguments in
+the live slot, including when the spine was built in two parts.
+A projection has its high bit set and cannot index the value arena.
+Rollback truncates the values with their spines, or leaves a marker
+that cannot match a neutral.
+
+Other non-empty neutrals use an open-addressing table per worker
+with entries `(tag, value id)`. Each tag is
 the hash's high word, whose top bits are the entry's home slot, so a
 growth, a rebuild below a region's mark and a deletion move entries by
 their tags alone. Before, each moved entry was rehashed from its value
