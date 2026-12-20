@@ -65,6 +65,23 @@ fn tag_of(h: u64) -> u32 {
     (h >> 32) as u32
 }
 
+/// A tag match still needs every elimination to agree. For short runs,
+/// compare a machine word or a pair of words at each end. The two reads
+/// can overlap, but together they cover the entire run.
+#[inline]
+fn same_elims(a: &[u32], b: &[u32]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    match n {
+        1 => a[0] == b[0],
+        2..=4 => a[..2] == b[..2] && a[n - 2..] == b[n - 2..],
+        5..=8 => a[..4] == b[..4] && a[n - 4..] == b[n - 4..],
+        _ => a == b,
+    }
+}
+
 /// Where a missing neutral goes in the table (see `Spines::find`).
 pub struct Slot(usize, u32);
 
@@ -279,24 +296,13 @@ impl Spines {
                 // invariant (A)); it is emptied with the arena
                 if let Val::Neu { head: h2, spine } = unsafe { vals.get_unchecked(v as usize).v } {
                     if h2 == head && self.len(spine) == n {
-                        // word by word (short runs: no memcmp call)
                         let a = self.args(spine);
-                        let b = self.args(base);
-                        let mut same = true;
-                        for k in 0..bl {
-                            if a[k] != b[k] {
-                                same = false;
-                                break;
-                            }
-                        }
-                        if same {
-                            for k in 0..extra.len() {
-                                if a[bl + k] != extra[k] {
-                                    same = false;
-                                    break;
-                                }
-                            }
-                        }
+                        let same = if base == EMPTY {
+                            same_elims(a, extra)
+                        } else {
+                            let (prefix, suffix) = a.split_at(bl);
+                            same_elims(prefix, self.args(base)) && same_elims(suffix, extra)
+                        };
                         if same {
                             #[cfg(feature = "cnt")]
                             loc::record(vals.len(), head, self.args(base), extra, true);
@@ -424,6 +430,44 @@ impl Spines {
 mod tests {
     use super::*;
     use super::super::{Memo, Rec};
+
+    #[test]
+    fn elimination_comparison_checks_every_word() {
+        // Same tag and head still cannot excuse a difference anywhere,
+        // including an argument versus a projection at the same index.
+        for n in 0..=17 {
+            let a: Vec<_> = (0..n as u32).collect();
+            let mut b = a.clone();
+            assert!(same_elims(&a, &b));
+            for i in 0..n {
+                b[i] ^= PROJ_BIT;
+                assert!(!same_elims(&a, &b), "length {n}, index {i}");
+                b[i] ^= PROJ_BIT;
+            }
+            b.push(0);
+            assert!(!same_elims(&a, &b));
+            assert!(!same_elims(&b, &a));
+        }
+    }
+
+    #[test]
+    fn neutral_lookup_agrees_at_every_spine_split() {
+        let mut sp = Spines::new(4096);
+        let mut vals = Vec::new();
+        let head = Head::Const(7, 0);
+        for n in 1..=17 {
+            let args: Vec<_> = (0..n as u32).map(|i| if i % 3 == 1 { i | PROJ_BIT } else { i }).collect();
+            let slot = sp.find(&vals, head, EMPTY, &args).unwrap_err();
+            let spine = sp.make(EMPTY, &args);
+            let v = vals.len() as V;
+            vals.push(Rec { v: Val::Neu { head, spine }, m: Memo::NEW });
+            sp.add(slot, v);
+            for k in 0..=n {
+                let base = if k == 0 { EMPTY } else { sp.make(EMPTY, &args[..k]) };
+                assert_eq!(sp.find(&vals, head, base, &args[k..]).ok(), Some(v), "length {n}, split {k}");
+            }
+        }
+    }
 
     #[test]
     fn growth_skips_dirty_slots_then_clears_and_reuses() {
