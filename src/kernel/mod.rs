@@ -309,11 +309,10 @@ fn plan_index(ix: &susz::index::Index<'_>, at: u64, names: &[String]) -> Result<
     // Append each matching key once in INDEX order. A declaration
     // may have several names, each of which must agree with MAIN.
     let mut marks = Vec::new();
-    let mut keys = Vec::new();
+    // When INDEX had to cap expansion, keep the matches front-coded too.
+    let mut keys = env::MarkKeys::new(!ix.expanded());
     let mut mark = |d: u32, key: &[u8]| {
-        let start = keys.len();
-        keys.extend_from_slice(key);
-        marks.push((d, ix.entries[d as usize], start..keys.len()));
+        marks.push((d, ix.entries[d as usize], keys.push(key)));
     };
     // Compare encoded keys throughout. At equal keys the exact requests
     // come first, since "A.*" must not match A itself.
@@ -362,9 +361,9 @@ fn plan_index(ix: &susz::index::Index<'_>, at: u64, names: &[String]) -> Result<
     if !miss.is_empty() {
         return Err((2, format!("declined: not found: {}: the file's INDEX declares no such name", miss.join(", "))));
     }
-    // MAIN visits declarations in file order. Use the byte offset to
+    // MAIN visits declarations in file order. Use the key id to
     // retain INDEX order among the names of an inductive block.
-    marks.sort_unstable_by_key(|(d, _, k)| (*d, k.start));
+    marks.sort_unstable_by_key(|(d, _, k)| (*d, *k));
     let mut targets: Vec<_> = marks.iter().map(|m| m.0).collect();
     targets.dedup();
     let up_to = targets.last().map_or(0, |&t| t + 1);
@@ -389,14 +388,14 @@ fn subset_targets_follow_encoded_order_and_keep_missing_names_in_request_order()
             let (d, entry, key) = &part.marks[i];
             assert_eq!(*d, targets[i]);
             assert_eq!(*entry, ix.entries[*d as usize]);
-            assert_eq!(part.keys[key.clone()], susz::index::key_of_dotted(name));
+            assert_eq!(part.keys.get(*key, &mut Vec::new()), susz::index::key_of_dotted(name));
         }
         let err = plan(&["zoo", "last", "zero", "A", "zoo", "missing"]).err().unwrap();
         assert_eq!(err, (2, "declined: not found: zoo, zero, zoo, missing: the file's INDEX declares no such name".into()));
         let (part, targets) = plan(&["good.*", "good", "good.*", "good.twice"]).unwrap();
         assert_eq!(targets, [2, 7]);
         assert_eq!(part.marks.len(), 2);
-        assert_eq!(part.keys[part.marks[1].2.clone()], susz::index::key_of_dotted("good.twice"));
+        assert_eq!(part.keys.get(part.marks[1].2, &mut Vec::new()), susz::index::key_of_dotted("good.twice"));
         assert_eq!(plan(&["good.*"]).unwrap().1, [7]);
         // The outer prefix finds good.twice, but the nested wildcard
         // has no descendants. Neither the exact name nor the first
@@ -421,10 +420,10 @@ fn subset_marks_every_matched_name_of_one_inductive_block_once() {
             let (part, targets) = plan_index(&ix, 0, &requests.map(String::from)).unwrap();
             assert_eq!(targets, [0]);
             assert_eq!(part.marks.len(), keys.len());
-            for ((d, entry, range), key) in part.marks.iter().zip(&keys) {
+            for ((d, entry, id), key) in part.marks.iter().zip(&keys) {
                 assert_eq!(*d, 0);
                 assert_eq!(*entry, ix.entries[0]);
-                assert_eq!(&part.keys[range.clone()], key);
+                assert_eq!(part.keys.get(*id, &mut Vec::new()), key);
             }
         }
     }
