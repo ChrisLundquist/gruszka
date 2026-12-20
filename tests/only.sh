@@ -89,6 +89,14 @@ damage kind a && run 2 '^index invalid: INDEX @ [0-9]+: entry 1: kind 1, its rec
 # declaration out of range, one entry too many, front coding off by one
 damage later useBad && run 2 '^index invalid: INDEX @ [0-9]+: a name INDEX gives declaration 5 is not declared by it$' --only useBad "$tmp/bad.susz" && full_same
 damage decl last && run 2 '^index invalid: INDEX @ [0-9]+: a name INDEX gives declaration 5 is not declared by it$' --only last "$tmp/bad.susz"
+# A real match and a false one can point to the same declaration.
+# In encoded key order good.twice comes before last. Check the second
+# name too, even if we have already verified the first one.
+damage later last &&
+  run 0 '^checked: good\.\* ' --only 'good.*' "$tmp/bad.susz" &&
+  run 2 '^index invalid: INDEX @ [0-9]+: a name INDEX gives declaration 7 is not declared by it$' --only 'good.*,last' "$tmp/bad.susz" &&
+  run 2 '^index invalid: INDEX @ [0-9]+: a name INDEX gives declaration 7 is not declared by it$' --only last,good.twice "$tmp/bad.susz" &&
+  full_same
 damage block good && run 2 '^index invalid: INDEX @ [0-9]+: entry 2: a block of 4 bytes at 0, its record.s is 3 bytes at 0$' --only good "$tmp/bad.susz" && full_same
 damage order && run 2 '^index invalid: INDEX @ [0-9]+: name 1: keys out of order$' --only good "$tmp/bad.susz" && full_same
 damage range && run 2 '^index invalid: INDEX @ [0-9]+: name 0: declaration 8 out of range$' --only good "$tmp/bad.susz" && full_same
