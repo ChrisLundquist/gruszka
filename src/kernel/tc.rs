@@ -1445,6 +1445,8 @@ pub struct Worker {
     shr: Vec<[u32; 8]>,
     /// nodes the current shape walk may still compute
     sh_left: u32,
+    /// `eq_sh`'s subterms still to walk: (stored, new, cut)
+    sh_todo: Vec<(u32, u32, u32)>,
     /// knobs: the branch of infer_full that missed (0 all, 1 used, 2 other)
     sh_branch: u32,
     /// `sh_get`'s key and lowest variable, for `sh_put`
@@ -1910,6 +1912,7 @@ impl Worker {
             ifr: vec![[0; 6]; 1usize << (IFR_BITS as i32 + DM_MAX)],
             shr: vec![[0; 8]; if sh_budget() != 0 { 1usize << (SHR_BITS as i32 + DM_MAX) } else { 1 }],
             sh_left: 0,
+            sh_todo: Vec::new(),
             sh_branch: 0,
             sh_key: (0, 0),
             sh_calls: 0,
@@ -7460,25 +7463,78 @@ impl Worker {
     /// `b` is `a` with its loose variables at or past `c` moved by `k`, at
     /// most `sh_left` nodes walked (false past it). Subterms with no
     /// variable at or past the cut must be one term id; a node's loose
-    /// range moves by `k` (which also decides a variable).
-    fn eq_sh(&mut self, a: u32, b: u32, c: u32, k: i64) -> bool {
-        let na = self.node(a);
-        if na.rng as u32 <= c {
-            return a == b;
-        }
-        let nb = self.node(b);
-        if na.kind != nb.kind || nb.rng as i64 != na.rng as i64 + k || self.sh_left == 0 {
-            return false;
-        }
-        self.sh_left -= 1;
-        match na.kind {
-            BVAR => true,
-            APP => self.eq_sh(na.a, nb.a, c, k) && self.eq_sh(na.b, nb.b, c, k),
-            PROJ => na.b == nb.b && self.proj_name(a) == self.proj_name(b) && self.eq_sh(na.a, nb.a, c, k),
-            LET => self.eq_sh(na.a, nb.a, c, k) && self.eq_sh(na.b, nb.b, c, k) && self.eq_sh(self.let_body(a), self.let_body(b), c + 1, k),
-            x if is_lam(x) || is_pi(x) => self.eq_sh(na.a, nb.a, c, k) && self.eq_sh(na.b, nb.b, c + 1, k),
-            _ => false,
-        }
+    /// range moves by `k` (which also decides a variable). One loop, the
+    /// subterms still to walk in `sh_todo`: a node, then its subterms
+    /// first to last, but an application's argument with no subterm of its
+    /// own where the application is met. What verifies does not depend on
+    /// the order: every node matches and they are `sh_left` at most.
+    fn eq_sh(&mut self, mut a: u32, mut b: u32, mut c: u32, k: i64) -> bool {
+        let mut todo = std::mem::take(&mut self.sh_todo);
+        todo.clear();
+        let mut left = self.sh_left;
+        let ok = loop {
+            let na = self.node(a);
+            if na.rng as u32 <= c {
+                if a != b {
+                    break false;
+                }
+            } else {
+                let nb = self.node(b);
+                if na.kind != nb.kind || nb.rng as i64 != na.rng as i64 + k || left == 0 {
+                    break false;
+                }
+                left -= 1;
+                match na.kind {
+                    BVAR => {}
+                    APP => {
+                        // the argument, when it has no subterm to walk:
+                        // here, not through `todo`
+                        let xa = self.node(na.b);
+                        if xa.rng as u32 <= c {
+                            if na.b != nb.b {
+                                break false;
+                            }
+                        } else if xa.kind == BVAR {
+                            let xb = self.node(nb.b);
+                            if xb.kind != BVAR || xb.rng as i64 != xa.rng as i64 + k || left == 0 {
+                                break false;
+                            }
+                            left -= 1;
+                        } else {
+                            todo.push((na.b, nb.b, c));
+                        }
+                        (a, b) = (na.a, nb.a);
+                        continue;
+                    }
+                    PROJ => {
+                        if na.b != nb.b || self.proj_name(a) != self.proj_name(b) {
+                            break false;
+                        }
+                        (a, b) = (na.a, nb.a);
+                        continue;
+                    }
+                    LET => {
+                        todo.push((self.let_body(a), self.let_body(b), c + 1));
+                        todo.push((na.b, nb.b, c));
+                        (a, b) = (na.a, nb.a);
+                        continue;
+                    }
+                    x if is_lam(x) || is_pi(x) => {
+                        todo.push((na.b, nb.b, c + 1));
+                        (a, b) = (na.a, nb.a);
+                        continue;
+                    }
+                    _ => break false,
+                }
+            }
+            match todo.pop() {
+                Some(x) => (a, b, c) = x,
+                None => break true,
+            }
+        };
+        self.sh_left = left;
+        self.sh_todo = todo;
+        ok
     }
     #[cfg(feature = "cnt")]
     #[inline(never)]
