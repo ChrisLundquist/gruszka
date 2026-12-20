@@ -66,7 +66,6 @@ pub(super) enum Undo {
     LamVar((u32, u32, u32)),
     VarSlot(u64),
     Shash(V),
-    Canon((u32, u32, u32)),
     NmOfVal(V),
     NmOfTerm((u64, u64)),
     NmInfer(u64),
@@ -1043,7 +1042,6 @@ impl Worker {
                 Undo::LamVar(k) if !self.lam_var.contains_key(k) => continue,
                 Undo::VarSlot(k) if !self.var_slots.contains_key(k) => continue,
                 Undo::Shash(v) if !self.shash_memo.contains_key(v) => continue,
-                Undo::Canon(k) if !self.canon_memo.contains_key(k) => continue,
                 Undo::NmOfVal(v) if !self.nm.of_val.contains_key(v) => continue,
                 Undo::NmOfTerm(k) if !self.nm.of_term.contains_key(k) => continue,
                 Undo::NmInfer(k) if !self.nm.infer.contains_key(k) => continue,
@@ -1055,7 +1053,6 @@ impl Worker {
                 Undo::LamVar(k) => self.de(r, k.1) || self.lam_var.get(k).is_some_and(|&x| self.dv(r, x)),
                 Undo::VarSlot(k) => self.var_slots.get(k).is_some_and(|&x| self.dv(r, x)),
                 Undo::Shash(v) => self.dv(r, *v),
-                Undo::Canon(k) => self.de(r, k.1) || self.canon_memo.get(k).is_some_and(|&x| self.dv(r, x)),
                 Undo::NmOfVal(v) => self.dv(r, *v),
                 Undo::NmOfTerm(k) => self.de(r, k.0 as u32),
                 Undo::NmInfer(k) => self.nm.infer.get(k).is_some_and(|x| self.dv(r, x.0)),
@@ -1103,9 +1100,6 @@ impl Worker {
                 }
                 Undo::Shash(v) => {
                     self.shash_memo.remove(&v);
-                }
-                Undo::Canon(k) => {
-                    self.canon_memo.remove(&k);
                 }
                 Undo::NmOfVal(v) => {
                     self.nm.of_val.remove(&v);
@@ -1639,11 +1633,6 @@ impl Worker {
                 bad("shash_memo");
             }
         }
-        for (k, &x) in self.canon_memo.iter() {
-            if de(k.1) || dv(x) {
-                bad("canon_memo");
-            }
-        }
         for &v in self.nm.of_val.keys() {
             if dv(v) {
                 bad("names of values");
@@ -1660,6 +1649,37 @@ impl Worker {
             }
         }
     }
+}
+
+#[test]
+fn shifted_walk_checks_the_cut_and_clears_pending_work() {
+    let mut w = rollback_worker();
+    let var = |i| (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == i).unwrap();
+    let (z, o) = (var(0), var(1));
+    let mut app = |f, x, r, mask| {
+        let t = w.blk.base + w.blk.len() as u32;
+        w.blk.push(APP, f, x, 0, r, mask);
+        t
+    };
+    let (a, b) = (app(z, z, 1, 1), app(o, o, 2, 2));
+    let (aa, bb) = (app(z, a, 1, 1), app(o, b, 2, 2));
+    let wrong = app(z, b, 2, 3);
+
+    // The application and both variables count. Below the cut #0 is fixed.
+    w.sh_left = 2;
+    assert!(!w.eq_sh(a, b, 0, 1));
+    w.sh_left = 3;
+    assert!(w.eq_sh(a, b, 0, 1));
+    assert_eq!(w.sh_left, 0);
+    w.sh_left = 3;
+    assert!(!w.eq_sh(a, b, 1, 1));
+
+    // The head fails with (a, b) still queued. The next walk starts fresh.
+    w.sh_left = 5;
+    assert!(!w.eq_sh(aa, wrong, 0, 1));
+    w.sh_left = 5;
+    assert!(w.eq_sh(bb, aa, 0, -1));
+    assert_eq!(w.sh_left, 0);
 }
 
 #[test]
@@ -1927,4 +1947,35 @@ fn binder_slots_follow_scope_and_rollback() {
     w.close_var(outer, depth - 1);
     assert_eq!(w.open_var(a).unwrap(), outer);
     w.close_var(outer, depth - 1);
+}
+
+/// A shared term whose subterms all fall into one slot of `cdm`: made in
+/// time linear in its nodes (each level made twice, 2^64 applications).
+#[test]
+fn shared_applications_in_one_slot_are_made_once() {
+    let mut w = rollback_worker();
+    let ty = w.intern(Val::Sort(ZERO)).unwrap();
+    let (x, y) = (w.fresh(ty).unwrap(), w.fresh(ty).unwrap());
+    let env = w.push_env(x, EMPTY);
+    let env = w.push_env(y, env);
+    let var = |w: &Worker, i| (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == i).unwrap();
+    let (z, o) = (var(&w, 0), var(&w, 1));
+    let mut app = |f, a| {
+        let t = w.blk.base + w.blk.len() as u32;
+        w.blk.push(APP, f, a, 0, 2, 3);
+        t
+    };
+    let mut t = app(z, o);
+    for _ in 0..64 {
+        let (a, b) = (app(t, z), app(t, o));
+        let (a, b) = (app(o, a), app(o, b));
+        let f = app(z, a);
+        t = app(f, b);
+    }
+    w.p1_active = true;
+    w.dmm.cdm = 0;
+    let v = w.thunk(t, env, 0).unwrap();
+    assert!(matches!(w.val(v), Val::Neu { .. }));
+    assert!(w.canon_own.len() <= 6 * 64);
+    assert_eq!(w.thunk(t, env, 0).unwrap(), v);
 }
