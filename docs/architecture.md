@@ -10,10 +10,18 @@ environment terms are loaded into memory in about a second, at 13 bytes
 each, while the 67 million terms inside proofs remain as bytes until their
 theorem is checked.
 
-Declarations are arranged in namespace order: they are grouped by the first
-two components of their namespace, groups follow their order of first
-appearance, and declarations within a group remain in file order.
-`SK_ORDER=file` keeps file order throughout. Each worker starts with a
+By default (`SK_ORDER=ns`), workers try to check declarations with similar
+types together. Among the first 16 binders of the declared type, the
+scheduler picks the first domain that is a constant or an application.
+Declarations with the same MAIN id for this domain share a group. This can
+keep the same instances and their reductions in a worker's session. The
+bound limits repeated walks of long types. Other declarations and all
+tracing runs use the first two namespace components as the group key.
+Groups follow first appearance, with file order inside each group.
+
+A group key affects only scheduling. Open terms with the same domain id
+can have different values under different binders. All checks still use
+the full context. `SK_ORDER=file` keeps file order throughout. Each worker starts with a
 contiguous part of the chosen order and takes chunks from the front; when it
 runs out, it takes the back half of the largest remaining part. The verdict
 does not depend on this order (see Soundness measures).
@@ -1344,8 +1352,8 @@ of the file, but it would also encounter and reject errors past that point,
 which Pestka does not.
 
 The driver checks only the targets and, before the last target, every safe
-inductive block and quotient record. As usual, workers process them in
-namespace order. Every other declaration read receives a verdict without a
+inductive block and quotient record. Workers process them in the
+selected order. Every other declaration read receives a verdict without a
 check: axioms, definitions, theorems and opaque constants are admitted as
 stated and counted in the `checked:` line, while unsafe and partial
 declarations are skipped and not counted (an unsafe or partial target is
