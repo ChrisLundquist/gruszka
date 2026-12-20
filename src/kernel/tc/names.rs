@@ -110,8 +110,11 @@ const NODE_SLOTS: usize = 1 << 15;
 
 #[derive(Default)]
 pub struct Names {
-    nodes: FxHashMap<(u8, u32, u32), u32>,
-    /// (tag, a, b, id) from `nodes`. Zero is neither cached tag.
+    /// (a, tag << 28 | b) -> id. Keep all 32 bits of a, in particular
+    /// the MAIN term index. Both tables draw ids from the same flags vector.
+    nodes: FxHashMap<(u32, u32), u32>,
+    wide_nodes: FxHashMap<(u8, u32, u32), u32>,
+    /// (tag, a, b, id) from either table. Zero is neither cached tag.
     hot_nodes: Vec<[u32; 4]>,
     /// value -> name (NONE: over budget or past half the stack once; not
     /// retried, milestone 45)
@@ -185,7 +188,7 @@ impl Names {
         fn h<K, W>(m: &FxHashMap<K, W>) -> usize {
             m.capacity() * (std::mem::size_of::<(K, W)>() + 1)
         }
-        h(&self.nodes) + h(&self.of_val) + h(&self.whnf) + h(&self.core) + h(&self.unfold)
+        h(&self.nodes) + h(&self.wide_nodes) + h(&self.of_val) + h(&self.whnf) + h(&self.core) + h(&self.unfold)
             + self.hot_nodes.capacity() * std::mem::size_of::<[u32; 4]>()
             + h(&self.infer) + h(&self.eq) + self.flags.capacity() + h(&self.peq)
             + self.of_term.slots.capacity() * std::mem::size_of::<TermSlot>()
@@ -205,7 +208,7 @@ impl Names {
                 m.clear();
             }
         }
-        if self.nodes.len() > super::capped(PNAMES_CAP) {
+        if self.flags.len() > super::capped(PNAMES_CAP) {
             self.flush_persistent();
         }
         clr(&mut self.of_val);
@@ -232,10 +235,11 @@ impl Names {
     }
     /// Empties the node table and every fact keyed by its nodes.
     pub fn flush_persistent(&mut self) {
-        if self.nodes.is_empty() && self.peq.is_empty() && self.peq_heads.is_empty() {
+        if self.flags.is_empty() && self.peq.is_empty() && self.peq_heads.is_empty() {
             return;
         }
         self.nodes = FxHashMap::default();
+        self.wide_nodes = FxHashMap::default();
         self.hot_nodes.fill([0; 4]);
         #[cfg(feature = "cnt")]
         self.cnt_sess.clear();
@@ -273,8 +277,14 @@ impl Names {
 
     #[inline(never)]
     fn intern_node(&mut self, tag: u8, a: u32, b: u32) -> u32 {
-        let n = self.nodes.len() as u32;
-        let r = *self.nodes.entry((tag, a, b)).or_insert(n);
+        let n = self.flags.len() as u32;
+        // A 12-byte entry instead of 16 for the usual case. Never mask off
+        // high bits: e.g. a Nat literal can use the full pair of words.
+        let r = if tag < 16 && b < 1 << 28 {
+            *self.nodes.entry((a, (tag as u32) << 28 | b)).or_insert(n)
+        } else {
+            *self.wide_nodes.entry((tag, a, b)).or_insert(n)
+        };
         if r == n {
             let f = match tag {
                 T_FV | T_VAL => 1,
@@ -598,6 +608,43 @@ mod node_tests {
         assert_eq!(nm.node(T_MAIN, v, v), main);
         assert_eq!(nm.nodes.len(), 3);
         assert_eq!(nm.flags.len(), 3);
+    }
+
+    #[test]
+    fn narrow_and_wide_nodes_share_ids_without_aliasing() {
+        let mut nm = Names::default();
+        let a = u32::MAX;
+        // The wide Nat has the same low 28 bits as the narrow one. Its
+        // high bit would overlap the low bit of T_NAT if packed.
+        let lo = (1 << 28) - 1;
+        let hi = (1 << 28) | lo;
+        assert_eq!(nm.node(T_NAT, a, lo), 0);
+        assert_eq!(nm.node(T_NAT, a, hi), 1);
+        assert_eq!(nm.node(T_NAT, a, u32::MAX), 2);
+        assert_eq!(nm.node(T_MAIN, a, lo), 3);
+        assert_eq!(nm.node(T_MAIN, a, hi), 4);
+        let v = nm.node(T_FV, 0, 0);
+        assert_eq!(v, 5);
+        let app = nm.node(T_APP, v, 1);
+        assert!(!nm.closed(app));
+        assert!(nm.closed(1));
+        assert_eq!(nm.nodes.len() + nm.wide_nodes.len(), nm.flags.len());
+        nm.reset();
+        assert_eq!(nm.node(T_NAT, a, hi), 1);
+        assert_eq!(nm.node(T_MAIN, a, hi), 4);
+        assert_eq!(nm.node(T_NAT, a, lo), 0);
+    }
+
+    #[test]
+    fn flush_forgets_even_a_wide_only_table() {
+        let mut nm = Names::default();
+        assert_eq!(nm.node(T_MAIN, 42, 1 << 28), 0);
+        assert!(nm.nodes.is_empty());
+        nm.flush_persistent();
+        assert_eq!(nm.node(T_FV, 1, 0), 0);
+        let leaf = nm.node(T_MAIN, 42, 1 << 28);
+        assert_eq!(leaf, 1);
+        assert!(nm.closed(leaf));
     }
 
     #[test]
