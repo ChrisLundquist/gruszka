@@ -4150,6 +4150,15 @@ impl Worker {
                     t = lb;
                 }
                 APP => {
+                    // A thunk may already have built the neutral for this
+                    // application. Keep the ordinary reads during tracing.
+                    if self.p1_active && !self.tr.on() {
+                        let i = Self::term_slot(t, ls, self.dmm.cdm);
+                        let e = if self.trng(t) == 0 { EMPTY } else { env };
+                        if let Some(v) = self.canonical_hit(i, t, e, ls) {
+                            return Ok(v);
+                        }
+                    }
                     // A neutral head consumes the entire application without
                     // beta steps. Build it directly, keeping the arguments
                     // in the same buffer as canon_app. Otherwise evaluate
@@ -4332,6 +4341,20 @@ impl Worker {
         true
     }
 
+    /// A successful canonical application is exactly a neutral value.
+    /// The caller supplies EMPTY for a closed term. Check the generation
+    /// before consulting a stored environment, as value IDs can be reused.
+    #[inline(always)]
+    fn canonical_hit(&self, i: usize, t: u32, env: u32, ls: u32) -> Option<V> {
+        let e = self.cdm[i];
+        if e[0] == t && e[2] == ls && e[3] == self.cgen
+            && (e[1] == env || self.same_used_entries(t, e[1], env))
+        {
+            return Some(e[4]);
+        }
+        None
+    }
+
     /// A lazy value for term `t`.
     /// Milestone 15: a variable is read inline at every call site.
     #[inline(always)]
@@ -4345,11 +4368,8 @@ impl Worker {
             // the canonical-application memo probed inline (see canon_app)
             let e2 = if n.rng == 0 { EMPTY } else { env };
             let i = Self::term_slot(t, ls, self.dmm.cdm);
-            let e = self.cdm[i];
-            if e[0] == t && e[2] == ls && e[3] == self.cgen
-                && (e[1] == e2 || self.same_used_entries(t, e[1], e2))
-            {
-                return Ok(e[4]);
+            if let Some(v) = self.canonical_hit(i, t, e2, ls) {
+                return Ok(v);
             }
             // milestone 23: canon_app does not probe the slot again
             return self.thunk_nv(t, env, ls, i);

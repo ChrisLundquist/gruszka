@@ -1678,6 +1678,46 @@ fn nested_rollbacks_forget_names_before_environment_ids_are_reused() {
 }
 
 #[test]
+fn eval_reuses_only_a_live_canonical_application() {
+    let mut w = rollback_worker();
+    w.p1_active = true;
+    let var = |i| (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == i).unwrap();
+    let (z, o) = (var(0), var(1));
+    let app = w.blk.base + w.blk.len() as u32;
+    w.blk.push(APP, o, z, 0, 2, 3);
+    let ty = w.intern(Val::Sort(ZERO)).unwrap();
+    let f = w.fresh(ty).unwrap();
+    let x = w.fresh(ty).unwrap();
+    let base = w.push_env(f, EMPTY);
+    let env = w.push_env(x, base);
+    let other = w.push_env(f, base);
+    let v = w.thunk(app, env, 0).unwrap();
+    let i = Worker::term_slot(app, 0, w.dmm.cdm);
+    assert_eq!(w.canonical_hit(i, app, env, 0), Some(v));
+    assert_eq!(w.eval(app, env, 0).unwrap(), v);
+    assert_eq!(w.canonical_hit(i, app, env, 1), None);
+    assert_eq!(w.canonical_hit(i, app, other, 0), None);
+    assert_ne!(w.eval(app, other, 0).unwrap(), v);
+    w.cgen_bump();
+    assert_eq!(w.canonical_hit(i, app, env, 0), None);
+
+    // Both environments agree on #0. The shallow one can be kept as
+    // is, while the deeper one needs a pruned frame. Rebuilding the
+    // closure argument would produce a different value ID.
+    let lam = w.blk.base + w.blk.len() as u32;
+    w.blk.push(LAM, z, o, 0, 1, 1);
+    let t = lam + 1;
+    w.blk.push(APP, z, lam, 0, 1, 1);
+    let deeper = w.push_env(f, env);
+    let cached = w.thunk(t, base, 0).unwrap();
+    let rebuilt = w.neutral_app::<false>(t, deeper, 0).unwrap().unwrap();
+    assert_ne!(cached, rebuilt);
+    assert_eq!(w.eval(t, deeper, 0).unwrap(), if w.tr.on() { rebuilt } else { cached });
+    w.cgen_bump();
+    assert_eq!(w.eval(t, deeper, 0).unwrap(), rebuilt);
+}
+
+#[test]
 fn generation_wrap_forgets_the_stashed_session_stamps() {
     let mut w = rollback_worker();
     w.sess_end = true;
