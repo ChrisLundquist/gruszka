@@ -12258,7 +12258,7 @@ fn sh_persist() -> bool {
 }
 /// The session's room: SESSION_L2 times the L2 of one core, or
 /// SK_SESSION_MIB (feature `knobs`)
-fn session_bytes() -> usize {
+pub(super) fn session_bytes() -> usize {
     if KNOBS {
         static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         if let Some(m) = *M.get_or_init(|| std::env::var("SK_SESSION_MIB").ok().and_then(|v| v.parse().ok())) {

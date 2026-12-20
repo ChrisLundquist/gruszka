@@ -168,6 +168,101 @@ fn thread_counts() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// Bring a few exceptionally large proof blocks to the front of the
+/// first worker's range. Taking these one at a time normally keeps their
+/// arenas from peaking together. Work stealing is unchanged, so an idle
+/// worker can still take pending proofs. All other declarations keep their
+/// relative order. Called only with a permutation of the full file.
+fn large_proofs_first(
+    order: &mut [u32], blocks: &[susz::read::BlockRef], workers: usize, chunk: usize, min_nodes: u64,
+) -> usize {
+    if workers < 2 || order.len() / workers < chunk {
+        return 0;
+    }
+    // The reader assigns each proof block its distinct declaration
+    // index. Size is a scheduling hint only. No block is opened here.
+    let mut candidates = Vec::new();
+    let mut total = 0u64;
+    for b in blocks {
+        total = total.saturating_add(b.exprs);
+        if b.exprs > min_nodes {
+            candidates.push((std::cmp::Reverse(b.exprs), b.decl));
+        }
+    }
+    if candidates.len() < 2 {
+        return 0;
+    }
+    candidates.sort_unstable();
+    // Bound this prefix by one chunk and one worker's share of the
+    // expression records. Avoid serializing most of a small workload.
+    let mut left = total / workers as u64;
+    let mut n = 0;
+    for &(std::cmp::Reverse(size), _) in candidates.iter().take(chunk) {
+        if size > left {
+            break;
+        }
+        left -= size;
+        n += 1;
+    }
+    if n < 2 {
+        return 0;
+    }
+    // Move ordinary proofs to the right in a single backward pass.
+    let mut chosen = vec![false; order.len()];
+    for &(_, d) in &candidates[..n] {
+        chosen[d as usize] = true;
+    }
+    let mut end = order.len();
+    for i in (0..order.len()).rev() {
+        let d = order[i];
+        if !chosen[d as usize] {
+            end -= 1;
+            order[end] = d;
+        }
+    }
+    assert_eq!(end, n);
+    for (slot, &(_, d)) in order.iter_mut().zip(&candidates[..n]) {
+        *slot = d;
+    }
+    n
+}
+
+#[test]
+fn large_proof_prefix_preserves_the_full_permutation() {
+    let mut order = [3, 6, 5, 0, 2, 4, 1, 7];
+    let original = order;
+    let block = |decl, exprs| susz::read::BlockRef {
+        decl, exprs, name: 0, offset: 0, length: 0, frontier: [0; 3],
+    };
+    let blocks = [
+        block(0, 10), block(1, 9), block(2, 9), block(3, 9),
+        block(4, 10), block(5, 13), block(6, 9), block(7, 9),
+    ];
+    // The largest two together exceed one worker's share at four workers.
+    assert_eq!(large_proofs_first(&mut order, &blocks, 4, 2, 9), 0);
+    assert_eq!(large_proofs_first(&mut order, &blocks, 1, 2, 9), 0);
+    assert_eq!(large_proofs_first(&mut order, &blocks, 2, 2, 10), 0);
+    assert_eq!(large_proofs_first(&mut order, &blocks, 2, 5, 9), 0);
+    assert_eq!(order, original);
+    assert_eq!(large_proofs_first(&mut order, &blocks, 2, 2, 9), 2);
+    assert_eq!(order, [5, 0, 3, 6, 2, 4, 1, 7]);
+    assert_eq!(large_proofs_first(&mut order, &blocks, 2, 4, 9), 3);
+    assert_eq!(order, [5, 0, 4, 3, 6, 2, 1, 7]);
+}
+
+#[test]
+fn sparse_proof_blocks_leave_the_other_declarations_in_order() {
+    let mut order = [8, 1, 3, 6, 0, 9, 2, 5, 4, 7];
+    let block = |decl, exprs| susz::read::BlockRef {
+        decl, exprs, name: 0, offset: 0, length: 0, frontier: [0; 3],
+    };
+    let blocks = [block(1, 8), block(3, 12), block(4, 8), block(5, 12), block(7, 8)];
+    // A tie keeps file order. Unselected blocks and declarations without
+    // a block keep their relative positions even when the budget is exact.
+    assert_eq!(large_proofs_first(&mut order, &blocks, 2, 4, 8), 2);
+    assert_eq!(order, [3, 5, 8, 1, 6, 0, 9, 2, 4, 7]);
+}
+
 fn finish(code: i32, msg: &str) -> ! {
     println!("{msg}");
     std::process::exit(code)
@@ -1076,6 +1171,16 @@ pub fn run() {
     // but only start workers with a nonempty initial partition.
     let active = workers.min(no.max(1));
     const CHUNK: usize = 32;
+    let mut order = order;
+    let lead = if !TRACING && only_names.is_none() && std::env::var_os("SK_ORDER").is_none() {
+        // The term nodes of each such block alone exceed all workers'
+        // session budgets together, before making the checker's values.
+        let nodes = tc::session_bytes() / std::mem::size_of::<env::Node>();
+        let threshold = (nodes as u64).saturating_mul(workers as u64);
+        large_proofs_first(&mut order, &env.blocks, workers, CHUNK, threshold)
+    } else {
+        0
+    };
     // milestone 24: each worker starts on its own contiguous part of the
     // order and takes chunks from its front; a worker whose part is empty
     // takes the back half of the largest part left (neighbours in namespace
@@ -1101,7 +1206,8 @@ pub fn run() {
             p[wi] = (mid, hi);
         }
         let (lo, hi) = p[wi];
-        let e = (lo + CHUNK).min(hi);
+        // One proof has no remaining chunk to spill to the other workers.
+        let e = if lo < lead { lo + 1 } else { (lo + CHUNK).min(hi) };
         p[wi].0 = e;
         Some((lo, e))
     };

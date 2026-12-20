@@ -317,6 +317,14 @@ namespace, and each worker takes a contiguous part of that order so that
 related proofs meet the same session. A worker that runs out takes half of
 the largest remaining part.
 
+In a full check with the default order, the scheduler can put a few
+large proofs first in one worker's range. It takes them one at a time
+to reduce overlap in memory use. Each selected proof block has enough
+expression records to exceed the workers' combined session budgets.
+The prefix is limited to one chunk and one worker's share of the proof
+expressions. Idle workers can still take work from this range. Explicit
+orders, subset checks and Kompot keep their usual scheduling.
+
 [Inside the kernel](docs/architecture.md) describes the data, values,
 checking process and every soundness measure.
 
