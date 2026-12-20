@@ -357,6 +357,15 @@ hD, m6c, rowOK49, gf3, probe300, c0f and lyLet; instructions and peak):
 
 Results: data/m37/README.txt.
 
+**Sparse products of packed integers.** Subtracting offsets from packed
+matrix entries can fill the space between them with ones. In base
+`B = 2^64`, a run of all-ones digits from `i` up to but excluding `j`
+is `B^j - B^i`. The sparse product adds the other factor at position
+`j` before subtracting it at `i`, so the accumulator stays nonnegative.
+The choice between sparse and library multiplication counts such a run
+as at most two rows. A `knobs` build with `SK_NAT_CHECK=1` compares
+the product with the library.
+
 **Nat operations (milestone 59).** Counters (`cnt`, `SK_NATCNT=1`: per
 operation and operand size, repeats, results equal to an operand) put
 the kernel's Nat operations at 20% of run349, ~50% of run124 and ~90%
@@ -367,7 +376,7 @@ a thousand digits was 39% of the run (w4: run124 -38.8%, 19063 ->
 11666 G, cycles -29%, peak 7.78 -> 8.36 GB; run349 -3.8%, LyOm -2%,
 c0f -0.7%, peaks equal). A scalar product on a copy (`clone() * d`) was
 tried first: its carry digit doubled the copy's buffer (run349 peak
-+5%). `SK_NAT_CHECK=1` (knobs) compares it with M37's loop.
++5%).
 
 Measured and kept off (knobs, both checked by `SK_NAT_CHECK=1`):
 
@@ -390,6 +399,21 @@ Measured and kept off (knobs, both checked by `SK_NAT_CHECK=1`):
   that sees a fused shift made in full to a big literal falls back to
   the plain path; that fixes one worker (LyOm w1 -3.7%, peak +2.4%) but
   not four (+1.2%, peak +11%).
+
+**Remainders of packed integers.** For `x % 2^t`, read the low `t`
+bits. For a divisor `(2^k - 1) * 2^t`, keep those same low bits and
+scan the remaining words once. A word at bit `p` relative to the cut
+has weight `2^(p % k)` modulo `2^k - 1`. Skip zeros and add each
+nonzero word at that offset in one accumulator. Reduce the sum modulo
+`2^k - 1` and put it above the saved bits. The checker verifies the
+entire run of ones in the divisor. It uses this path on 64-bit targets
+for runs of at least 512 bits when the dividend is at least twice as
+wide as the divisor.
+
+Both evaluators use this path on already evaluated Nat literals.
+Operand evaluation, numeral size limits and the `x % 0 = x` rule stay
+the same. `SK_NAT_CHECK=1` in a `knobs` build checks the fast
+remainders against the library.
 
 **Loops that give back (milestone 38).** CFSG's Fi24P7.MS.a0 multiplies
 42 bit-sliced 781x781 matrices over GF(3) (609961-bit numbers) and held
@@ -1374,6 +1398,25 @@ full check rejects.
   is caught.
 - Closedness is checked for every type, value, recursor type and rule. A
   loose bound variable met during evaluation is an error, not a crash.
+- A Nat operation of `NAT_OPS` is computed natively only when its constant
+  is a safe definition with no universe parameters and the type `Nat → Nat
+  → Nat` (`Nat → Nat → Bool` for `beq` and `ble`), checked syntactically
+  at load (`op_own`), with `Nat` the built-in inductive (`nat_ok`) and,
+  for `beq` and `ble`, `Bool` the built-in one (`bool_ok`: `Bool : Type`,
+  safe, `Bool.false` then `Bool.true`, no fields). Its body is checked
+  like any definition's; its agreement with the native arithmetic is
+  trusted (README, Nat arithmetic is trusted). Kompot reads the sigs the
+  decision rests on (`Env::nat_op`): the operation's own; Nat's and, for
+  `beq` and `ble`, Bool's only when the operation's own sig would make it
+  the built-in (a constant of another type does not depend on the blocks).
+  Vectors: `{good,bad}_natop_*`.
+- The generation counter of the direct tables (`cgen_bump`), the
+  rollback epoch of opaque name leaves (`reg_epoch`) and the ids of
+  used-entry keys (`uenv_next`) cannot wrap into a value still in use: a
+  generation wrap clears every stamped table, including the session's
+  tables put aside during a scratch declaration; at the last epoch every
+  region is kept instead of rolled back; past the last used-entry id a key
+  gets none (the plain path runs).
 - Reduction is total on garbage: lookups are bounds checked; a failed
   foreign block or unknown constant only stops that reduction (or declines);
   deep recursion declines at a stack budget; and panics are caught and

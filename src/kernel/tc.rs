@@ -746,9 +746,10 @@ fn nat_sized(n: BigUint) -> Result<BigUint, &'static str> {
 /// once per short digit, zeros included, so the rows are never slower and
 /// skip the zeros (CFSG's bit-sliced tables: 609 kbit numbers with ~200
 /// nonzero digits times 16-digit ones, 10x); past 32 digits it is
-/// Karatsuba's, which the rows beat only on a long factor at most a
-/// quarter of whose digits are nonzero. Two digits: the library's own path
-/// is faster (M2, 9500-digit long factor: rows 0.5x at full density).
+/// Karatsuba's, so use rows only if there are at most a quarter as many
+/// rows as digits in the long factor. A run of all-ones digits costs at
+/// most two rows. Two digits: the library's own path is faster (M2,
+/// 9500-digit long factor: rows 0.5x at full density).
 fn nat_mul(x: &BigUint, y: &BigUint) -> BigUint {
     let r = nat_mul_any(x, y);
     if KNOBS && nat_check() {
@@ -762,41 +763,74 @@ fn nat_mul_any(x: &BigUint, y: &BigUint) -> BigUint {
     if sn < 3 || ln < 64 {
         return x * y;
     }
-    if sn > 32 && l.iter_u64_digits().filter(|&d| d != 0).count() * 4 > ln {
-        return x * y;
+    if sn > 32 {
+        let (mut rows, mut ones) = (0, 0usize);
+        for d in l.iter_u64_digits() {
+            ones = if d == u64::MAX { ones + 1 } else { 0 };
+            if d != 0 && ones <= 2 {
+                rows += 1;
+                if rows > ln / 4 {
+                    return x * y;
+                }
+            }
+        }
     }
     nat_mul_sparse(l, s, ln, sn)
 }
-/// `l * s` by the nonzero digits of `l`, each times all of `s`.
+/// Add one row of the product, `b * s`, at the start of `out`.
+#[inline]
+fn nat_add_row(out: &mut [u64], s: &[u64], b: u64) {
+    let mut carry = 0u128;
+    for (dst, &a) in out.iter_mut().zip(s) {
+        let t = a as u128 * b as u128 + *dst as u128 + carry;
+        *dst = t as u64;
+        carry = t >> 64;
+    }
+    let mut k = s.len();
+    while carry != 0 {
+        let t = out[k] as u128 + carry;
+        out[k] = t as u64;
+        carry = t >> 64;
+        k += 1;
+    }
+}
+/// `l * s` by the nonzero digits and all-ones runs of `l`.
 // pisemnie, w słupku. pani od matmy byłaby dumna.
 fn nat_mul_sparse(l: &BigUint, s: &BigUint, ln: usize, sn: usize) -> BigUint {
     let sd: smallvec::SmallVec<[u64; 16]> = s.iter_u64_digits().collect();
     debug_assert_eq!(sd.len(), sn);
     let mut out = vec![0u64; ln + sn + 1];
-    for (j, b) in l.iter_u64_digits().enumerate() {
+    let mut digits = l.iter_u64_digits().enumerate().peekable();
+    while let Some((j, b)) = digits.next() {
         if b == 0 {
             continue;
         }
-        let mut carry = 0u128;
-        for (i, &a) in sd.iter().enumerate() {
-            let t = a as u128 * b as u128 + out[i + j] as u128 + carry;
-            out[i + j] = t as u64;
-            carry = t >> 64;
+        // Subtracting an offset from a packed column can leave long runs
+        // of all ones between entries. In base B = 2^64, a run [j, end)
+        // contributes s * B^end - s * B^j. Add the high row first, so
+        // even overlapping rows cannot borrow past the accumulator.
+        if b == u64::MAX {
+            let mut end = j + 1;
+            while digits.next_if(|&(_, d)| d == u64::MAX).is_some() {
+                end += 1;
+            }
+            if end - j > 1 {
+                nat_add_row(&mut out[end..], &sd, 1);
+                let mut borrow = false;
+                for (dst, &a) in out[j..].iter_mut().zip(&sd) {
+                    (*dst, borrow) = dst.borrowing_sub(a, borrow);
+                }
+                let mut k = j + sn;
+                while borrow {
+                    (out[k], borrow) = out[k].overflowing_sub(1);
+                    k += 1;
+                }
+                continue;
+            }
         }
-        let mut k = j + sn;
-        while carry != 0 {
-            let t = out[k] as u128 + carry;
-            out[k] = t as u64;
-            carry = t >> 64;
-            k += 1;
-        }
+        nat_add_row(&mut out[j..], &sd, b);
     }
-    let mut d = Vec::with_capacity(out.len() * 2);
-    for w in out {
-        d.push(w as u32);
-        d.push((w >> 32) as u32);
-    }
-    BigUint::new(d)
+    BigUint::from_u64_digits(&out)
 }
 /// knobs: SK_NAT_IDENT=1 turns `ground::nat_ident` on (off by default:
 /// its checks cost more than the copies they save, run349 +0.8%, c0f
@@ -2707,6 +2741,11 @@ impl Worker {
             self.pdm.iter_mut().for_each(|s| *s = [0; 5]);
             self.udm.iter_mut().for_each(|s| *s = [0; 5]);
             self.lam_dm.iter_mut().for_each(|s| *s = [0; 6]);
+            // the session tables put aside (`stash`, swapped during a
+            // scratch declaration) are stamped with generations too: a
+            // stamp that survived the wrap would read as current again
+            self.stash.stab.iter_mut().for_each(|s| *s = 0);
+            self.stash.ctab.iter_mut().for_each(|s| *s = 0);
             self.gen_top = 1;
             // the stashed session's stamps are gone too: it must end
             self.sess_end = true;
@@ -4247,14 +4286,19 @@ impl Worker {
         }
         self.eval_loop(t, env, ls)
     }
+    #[inline(always)]
+    fn eval_tick(&mut self) -> R<()> {
+        self.tick()?;
+        #[cfg(feature = "cnt")]
+        { self.stats.evals += 1; }
+        Ok(())
+    }
     #[inline(never)]
     fn eval_loop(&mut self, t: u32, env: u32, ls: u32) -> R<V> {
         let (mut t, mut env, mut ls) = (t, env, ls);
         // tail positions (let bodies, the last beta step) loop instead of recursing
         loop {
-            self.tick()?;
-            #[cfg(feature = "cnt")]
-            { self.stats.evals += 1; }
+            self.eval_tick()?;
             match self.tk(t) {
                 LET => {
                     let lb = self.let_body(t);
@@ -4847,6 +4891,19 @@ impl Worker {
                 env = if self.trng(body) == 0 { EMPTY } else { e2 };
                 continue;
             }
+            // Evaluating a projection produces a neutral, so the remaining
+            // arguments just extend its spine. Keep eval_loop's tick and
+            // force the structure as usual, but intern only the final value.
+            let rest = &args[i..];
+            if self.tk(body) == PROJ && rest.len() < 8 {
+                self.eval_tick()?;
+                let s = self.eval(self.ta(body), e2, ls)?;
+                let (head, spine, elim) = self.projection(s, self.tb(body), self.proj_name(body))?;
+                let mut xs = [0; 8];
+                xs[0] = elim;
+                xs[1..=rest.len()].copy_from_slice(rest);
+                return self.neu(head, spine, &xs[..=rest.len()]);
+            }
             let f = self.eval(body, e2, ls)?;
             let f = self.force(f)?;
             match self.val(f) {
@@ -4855,12 +4912,18 @@ impl Worker {
                     env = e3;
                     ls = l3;
                 }
-                _ => return self.apply_many(f, &args[i..]),
+                Val::Neu { head, spine } => return self.neu(head, spine, rest),
+                _ => return self.apply_many(f, rest),
             }
         }
     }
 
     pub fn proj_val(&mut self, s: V, idx: u32, sname: u32) -> R<V> {
+        let (head, spine, elim) = self.projection(s, idx, sname)?;
+        self.neu(head, spine, &[elim])
+    }
+
+    fn projection(&mut self, s: V, idx: u32, sname: u32) -> R<(Head, u32, u32)> {
         let s = self.force(s)?;
         // Equal name records denote one structure.  Keep a raw representative
         // in `projs`, but do not create distinct projection eliminators for it.
@@ -4875,8 +4938,8 @@ impl Worker {
             }
         };
         match self.val(s) {
-            Val::Neu { head, spine } => self.neu(head, spine, &[e]),
-            _ => self.neu(Head::Stuck(s), EMPTY, &[e]),
+            Val::Neu { head, spine } => Ok((head, spine, e)),
+            _ => Ok((Head::Stuck(s), EMPTY, e)),
         }
     }
 
@@ -4884,6 +4947,11 @@ impl Worker {
     fn apply_elims(&mut self, mut v: V, elims: &[u32]) -> R<V> {
         let mut k = 0;
         while k < elims.len() {
+            // The projection ids in this spine are already canonical.
+            // Neither a projection nor an argument forces a neutral.
+            if let Val::Neu { head, spine } = self.val(v) {
+                return self.neu(head, spine, &elims[k..]);
+            }
             let e = elims[k];
             if e & PROJ_BIT != 0 {
                 let (sn, i) = self.projs[(e & !PROJ_BIT) as usize];
@@ -7362,9 +7430,7 @@ impl Worker {
         // release-da: on for every inference that reaches it (closed terms
         // too, no cost model), so the gates' small files reach name hits
         let mut nm_on = cfg!(debug_assertions)
-            || self.nm.icalls < INFER_NAME_CALLS
-            || (self.nm.hits[3] * INFER_NAME_HITS >= self.nm.icalls
-                && (self.nm.icalls < 4 * INFER_NAME_CALLS || self.nm.ispent <= INFER_NAME_PAY * self.nm.isaved));
+            || infer_names_pay(self.nm.icalls, self.nm.hits[3], self.nm.ispent, self.nm.isaved);
         // milestone 32: off is tried again, on a fresh sample, once the
         // declaration has run twice as long as when it went off (the first
         // calls depend on what the session's caches already answer: igusaSep
@@ -8187,7 +8253,7 @@ impl Worker {
             key.push(self.env_at(env, i)?);
             m &= m - 1;
         }
-        let id = self.uenv_id(key);
+        let id = self.uenv_id(key)?;
         if true {
             self.udm[slot] = [u as u32, (u >> 32) as u32, env, self.cgen, id];
         }
@@ -8195,18 +8261,20 @@ impl Worker {
     }
 
     /// Milestone 36: the id of used-entries key `key` (counted, not the
-    /// map's length: a rollback removes entries).
-    fn uenv_id(&mut self, key: smallvec::SmallVec<[u32; 8]>) -> u32 {
+    /// map's length: a rollback removes entries). None once the session
+    /// has handed out every id (a wrap would give a removed key's id to
+    /// another key): no id, and the plain path runs.
+    fn uenv_id(&mut self, key: smallvec::SmallVec<[u32; 8]>) -> Option<u32> {
         if let Some(&id) = self.uenv_map.get(&key) {
-            return id;
+            return Some(id);
         }
         let id = self.uenv_next;
-        self.uenv_next += 1;
+        self.uenv_next = id.checked_add(1)?;
         if self.reg_vm != 0 {
             self.undo.push(Undo::Uenv(key[..].into()));
         }
         self.uenv_map.insert(key, id);
-        id
+        Some(id)
     }
 
     /// Milestone 29: `used_env_id` past 63 entries, for a term reading at
@@ -8234,7 +8302,7 @@ impl Worker {
         for &i in vs.iter() {
             key.push(self.env_at(env, i)?);
         }
-        Some(self.uenv_id(key))
+        self.uenv_id(key)
     }
 
     /// Milestone 29: the loose variables of `t` (range past 63), sorted, if
@@ -12372,7 +12440,28 @@ const INFER_NAME_FUEL: u32 = 4096;
 const INFER_NAME_CALLS: u64 = 256;
 const INFER_REARM: u32 = 2;
 const INFER_NAME_HITS: u64 = 4;
-const INFER_NAME_PAY: u64 = 8;
+// The bounded memo can revisit more nodes per hit, at a lower cost
+// per node. At eight nodes per tick, large ModularCurve declarations
+// abandoned useful inference hits. Keep the per-walk fuel unchanged.
+const INFER_NAME_PAY: u64 = 32;
+
+#[inline]
+fn infer_names_pay(calls: u64, hits: u64, walked: u64, saved: u64) -> bool {
+    calls < INFER_NAME_CALLS
+        || (hits * INFER_NAME_HITS >= calls
+            && (calls < 4 * INFER_NAME_CALLS || walked <= INFER_NAME_PAY * saved))
+}
+
+#[test]
+fn inference_name_cost_after_warmup() {
+    assert!(infer_names_pay(255, 0, 5000, 0));
+    assert!(!infer_names_pay(256, 63, 0, 100));
+    assert!(infer_names_pay(1023, 256, 5000, 0));
+    assert!(infer_names_pay(1024, 256, 3200, 100));
+    assert!(!infer_names_pay(1024, 256, 3201, 100));
+    assert!(!infer_names_pay(1024, 255, 1, 100));
+}
+
 const P2_VALUES: u64 = 1 << 20;
 const MEMO_FLUSH: usize = 1 << 20;
 const P2_UNFOLDS: u64 = if cfg!(debug_assertions) { 0 } else { 10_000 };
@@ -12470,15 +12559,17 @@ mod projected_env_tests {
 #[cfg(test)]
 mod nat_tests {
     use super::*;
-    #[test]
-    fn nat_bits_and_ident_match() {
-        let mut seed = 0x0bad_cafe_1234_5678u64;
-        let mut rnd = || {
+    fn random_words(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed
-        };
+        }
+    }
+    #[test]
+    fn nat_bits_and_ident_match() {
+        let mut rnd = random_words(0x0bad_cafe_1234_5678);
         for _ in 0..3000 {
             let n = (rnd() % 40) as usize;
             let x = BigUint::new((0..2 * n).map(|_| if rnd() % 3 == 0 { 0 } else { rnd() as u32 }).collect());
@@ -12501,14 +12592,48 @@ mod nat_tests {
         }
     }
     #[test]
-    fn nat_mul_matches() {
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let mut rnd = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
+    fn nat_mod_matches() {
+        let op = NAT_OPS.iter().position(|&name| name == "mod").unwrap();
+        let check = |x: &BigUint, y: &BigUint| {
+            let Ok(ground::NatR::N(r)) = ground::nat_fold(op, x, y) else { panic!("Nat.mod") };
+            let want = if y.is_zero() { x.clone() } else { x % y };
+            assert_eq!(r, want, "x bits {}, y bits {}, shift {:?}", x.bits(), y.bits(), y.trailing_zeros());
         };
+        let bit = |i: usize| BigUint::one() << i;
+        let x = bit(4096) + bit(124) + 7u32;
+        check(&BigUint::zero(), &BigUint::zero());
+        check(&x, &BigUint::zero());
+        for t in [0, 1, 63, 64, 65, 124, 512, 4097] {
+            check(&x, &bit(t));
+            check(&x, &(bit(t) + 1u32));
+        }
+        for (k, t) in [(511, 0), (512, 0), (512, 1), (513, 63), (575, 64), (576, 65), (1022, 73)] {
+            let y = bit(k + t) - bit(t);
+            let multiple = (&y << (3 * k)) + &y;
+            check(&BigUint::zero(), &y);
+            check(&y, &y);
+            check(&multiple, &y);
+            check(&(&multiple - 1u32), &y);
+            check(&(&multiple + 1u32), &y);
+            let sparse = bit(2 * (k + t) - 1) + bit(k + t + 7) + bit(t + 3) + 1u32;
+            check(&sparse, &y);
+            // Carries across chunks, a short last chunk, and a hole in the mask.
+            let dense = bit(7 * k + t + 31) - 1u32;
+            check(&dense, &y);
+            check(&dense, &(&y - bit(t + k / 2)));
+        }
+        let mut rnd = random_words(0x8aa1_c377_cae9_0245);
+        for _ in 0..128 {
+            let t = rnd() as usize % 256;
+            let k = 512 + rnd() as usize % 1024;
+            let x = BigUint::new((0..256).map(|_| rnd() as u32).collect());
+            check(&x, &bit(t));
+            check(&x, &(bit(k + t) - bit(t)));
+        }
+    }
+    #[test]
+    fn nat_mul_matches() {
+        let mut rnd = random_words(0x1234_5678_9abc_def0);
         for _ in 0..2000 {
             let nl = 32 + (rnd() % 64) as usize;
             let ns = 1 + (rnd() % 4) as usize;
@@ -12534,6 +12659,30 @@ mod nat_tests {
             assert_eq!(nat_mul(&y, &x), &x * &y);
             let m = BigUint::new(vec![u32::MAX; 2 * ns]);
             assert_eq!(nat_mul(&x, &m), &x * &m);
+        }
+        // Signed packed columns leave runs of all ones. Exercise runs at
+        // both ends, overlapping product rows and long borrow chains.
+        for ns in [3, 16, 32, 33, 65] {
+            for trial in 0..32 {
+                let mut a = [u64::MAX; 192];
+                let mut b = vec![u64::MAX; ns];
+                if trial != 0 {
+                    a.fill(0);
+                    a[0..ns - 1].fill(u64::MAX);
+                    a[ns - 1] = u64::MAX - 1;
+                    a[ns..ns + 1 + rnd() as usize % ns].fill(u64::MAX);
+                    a[191 - rnd() as usize % 60..].fill(u64::MAX);
+                    for d in &mut b {
+                        *d = match rnd() % 3 { 0 => 0, 1 => u64::MAX, _ => rnd() };
+                    }
+                    b[ns - 1] |= 1;
+                }
+                let x = BigUint::from_u64_digits(&a);
+                let y = BigUint::from_u64_digits(&b);
+                let want = &x * &y;
+                assert_eq!(nat_mul(&x, &y), want, "digits {ns}, trial {trial}");
+                assert_eq!(nat_mul(&y, &x), want, "digits {ns}, trial {trial}");
+            }
         }
     }
 }
