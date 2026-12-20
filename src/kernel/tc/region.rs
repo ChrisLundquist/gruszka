@@ -1155,6 +1155,10 @@ impl Worker {
             }
             match v {
                 Val::Neu { spine, .. } if spine != EMPTY => {}
+                // mk_nat bypasses vmap for worker-local numbers. Keep
+                // removing file, proof-block and string literals.
+                Val::Lit(i) if i < BLIT_BASE && i >= self.env.lits.len() as u32 + r.wm
+                    && matches!(self.wlits[i as usize - self.env.lits.len()], LitVal::Nat(_)) => {}
                 _ => {
                     let k = vkey(&v);
                     if self.vmap.get(&k) == Some(&d) {
@@ -1884,10 +1888,37 @@ fn colliding_applications_preserve_the_term_and_check_mode() {
     assert_eq!(w.infer_full(bad, env, 0, true), Err(Stop::Reject));
 }
 
+#[test]
+fn computed_nats_keep_content_ids_across_region_cuts() {
+    let mut w = rollback_worker();
+    w.big_share = true;
+    let small = w.mk_nat(BigUint::from(42u32)).unwrap();
+    assert_eq!(w.mk_nat(BigUint::from(42u32)).unwrap(), small);
+    let large = BigUint::one() << 150000usize;
+    let other = &large + (BigUint::one() << 99usize);
+    assert_eq!(lit_key(&large), lit_key(&other));
+    let prior = w.mk_nat(large.clone()).unwrap();
+    let mark = w.reg_open_marks();
+    let dropped = w.mk_nat(BigUint::from(43u32)).unwrap();
+    let old = w.mk_nat(other.clone()).unwrap();
+    for v in [small, prior, dropped, old] {
+        assert!(!w.vmap.contains_key(&vkey(&w.val(v))));
+    }
+    let recipe = w.reg_reach(&mark, old, 16).unwrap();
+    let moved = w.reg_cut(&mark, recipe, old).unwrap();
+    assert_eq!(moved, dropped);
+    assert_eq!(w.mk_nat(other.clone()).unwrap(), moved);
+    assert_eq!(w.nat_ref(moved), Some(&other));
+    assert_eq!(w.mk_nat(large).unwrap(), prior);
+    assert_eq!(w.mk_nat(BigUint::from(42u32)).unwrap(), small);
+    assert_ne!(w.mk_nat(BigUint::from(43u32)).unwrap(), moved);
+    assert!(!w.vmap.contains_key(&vkey(&w.val(moved))));
+}
+
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 9 workers), even when
+    // worker its own pair of block arenas (room for 10 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
@@ -1896,7 +1927,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 9).unwrap();
+        region().layout(env.main.len(), 10).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));

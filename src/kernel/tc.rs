@@ -4015,7 +4015,10 @@ impl Worker {
         }
         debug_assert!(i < BLIT_BASE, "session literals reach the blocks' ids");
         self.wlits.push(LitVal::Nat(n));
-        let v = self.intern(Val::Lit(i))?;
+        // The worker slot is fresh. Computed numbers share values by
+        // content through nat_map and big_map, never by this slot number.
+        // File and block literals still go through lit_value.
+        let v = self.mk(Val::Lit(i))?;
         if let Some(k) = small {
             self.nat_map.insert(k, v);
             self.ulog(Undo::Nat(k));
