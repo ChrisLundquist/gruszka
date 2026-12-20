@@ -6,12 +6,10 @@ CAP=${CAP:-$(cd "$(dirname "$0")" && pwd)/capped}
 #   measure.sh FILE "WORKERS..." RUNS [MB] [SECONDS]
 # ARGS (milestone 26) goes before FILE, e.g. ARGS="--only Int.neg_ediv";
 # BIN may be another kernel taking FILE WORKERS (Pestka's main).
-S=${GRUSZKA_WORK:-${TMPDIR:-/tmp}/gruszka-work}
 BIN=${BIN:-$(cd "$(dirname "$0")/.." && pwd)/target/release/gruszka}
 F=$1; WS=${2:-1}; RUNS=${3:-3}; MB=${4:-8000}; SECS=${5:-900}
-LOCK=$S/measure.lock
-until mkdir $LOCK 2>/dev/null; do sleep 5; done
-trap 'rmdir $LOCK' EXIT
+source "$(dirname "$0")/withlock.sh" || exit 1
+acquire_measure_lock || exit 1
 echo "# $(date '+%F %T') $(pmset -g batt | head -1 | sed "s/Now drawing from //") $(git -C ${GRUSZKA_DIR:-$(cd "$(dirname "$0")/.." && pwd)} rev-parse --short HEAD) $(basename $F) $(basename $BIN)"
 cat $F > /dev/null
 for w in $WS; do
