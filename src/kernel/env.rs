@@ -1629,9 +1629,10 @@ pub enum LoadError {
 pub struct Part {
     /// Declarations read: MAIN stops after declaration `up_to - 1`.
     pub up_to: u32,
-    /// Per target declaration: its INDEX entry and the keys asked for that
-    /// INDEX says it declares.
-    pub marks: FxHashMap<u32, (susz::index::Entry, Vec<Vec<u8>>)>,
+    /// One mark per matched name, ordered by declaration id. The range
+    /// addresses the encoded name in `keys`.
+    pub marks: Vec<(u32, susz::index::Entry, std::ops::Range<usize>)>,
+    pub keys: Vec<u8>,
     /// Where INDEX starts (absolute), for messages.
     pub index_at: u64,
 }
@@ -1642,7 +1643,7 @@ pub struct Part {
 /// names asked for, each of which must be declared by this record.
 fn mark_wrong(
     e: &susz::index::Entry,
-    keys: &[Vec<u8>],
+    key: &[u8],
     n: u32,
     off: u64,
     d: &Decl<'_>,
@@ -1666,13 +1667,10 @@ fn mark_wrong(
             ));
         }
     }
-    for k in keys {
-        match st.canon.find_key(bytes, k) {
-            Some(c) if st.canon_decl.get(c as usize) == Some(&n) => {}
-            _ => return Some(format!("a name INDEX gives declaration {n} is not declared by it")),
-        }
+    match st.canon.find_key(bytes, key) {
+        Some(c) if st.canon_decl.get(c as usize) == Some(&n) => None,
+        _ => Some(format!("a name INDEX gives declaration {n} is not declared by it")),
     }
-    None
 }
 
 /// Loads the file; with `part` (milestone 26) MAIN is read only up to the
@@ -1711,6 +1709,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             let mut m = file.main();
             let start = m.start();
             let proofs = file.section(susz::format::SEC_PROOFS).map_or(0, |s| s.offset);
+            let mut marks = p.marks.iter().peekable();
             let mut read = 0u32;
             while read < p.up_to {
                 let ev = match m.next() {
@@ -1729,8 +1728,9 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
                     Event::Expr { id, expr } => ld.expr(*id, expr),
                     Event::Frontier { .. } => Ok(()),
                     Event::Decl { index, offset, decl } => {
-                        if let Some((e, keys)) = p.marks.get(index) {
-                            if let Some(w) = mark_wrong(e, keys, *index, offset - start, decl, proofs, m.state(), bytes) {
+                        while let Some((_, e, range)) = marks.next_if(|m| m.0 == *index) {
+                            let key = &p.keys[range.clone()];
+                            if let Some(w) = mark_wrong(e, key, *index, offset - start, decl, proofs, m.state(), bytes) {
                                 return Err(LoadError::IndexInvalid(format!("INDEX @ {}: {w}", p.index_at)));
                             }
                         }
