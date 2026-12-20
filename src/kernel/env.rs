@@ -601,6 +601,37 @@ pub fn rng_bind(body: u32) -> u32 {
     body.saturating_sub(1)
 }
 
+/// Raw CONST nodes store a word offset and a list length, each u32.
+/// Check both before writing either, including for a proof block.
+#[inline]
+fn raw_level_list(offset: usize, len: u64) -> Option<(u32, u32)> {
+    Some((u32::try_from(offset).ok()?, u32::try_from(len).ok()?))
+}
+
+/// Interned lists reserve the two high bits for LL_POOL and LL_SIDE.
+/// Only the start offset carries the tag.
+#[inline]
+pub(super) fn tagged_level_offset(offset: usize) -> Option<u32> {
+    u32::try_from(offset).ok().filter(|&o| o < 1 << 30)
+}
+
+#[test]
+fn level_list_offsets_fit_before_tagging_or_narrowing() {
+    let last = (1usize << 30) - 1;
+    assert_eq!(tagged_level_offset(last), Some(last as u32));
+    assert_eq!(tagged_level_offset(last + 1), None);
+    assert_eq!(tagged_level_offset(usize::MAX), None);
+    // Proof block starts are not tagged. The length lives in a
+    // separate word and retains all 32 bits in either representation.
+    assert_eq!(raw_level_list(last + 1, 1), Some((1 << 30, 1)));
+    assert_eq!(raw_level_list(u32::MAX as usize, u32::MAX as u64), Some((u32::MAX, u32::MAX)));
+    assert_eq!(raw_level_list(0, 1u64 << 32), None);
+    if let Ok(large) = usize::try_from(1u64 << 32) {
+        assert_eq!(tagged_level_offset(large), None);
+        assert_eq!(raw_level_list(large, 1), None);
+    }
+}
+
 /// Appends one decoded expression; `base` is the global id of block-local
 /// expression 0 (MAIN uses 0). `rng_of` looks up the range of an id below
 /// `base` (or in `cols` above it). Literals go to `lits`.
@@ -615,7 +646,7 @@ pub fn push_expr(
     lvl_map: &[u32],
     main: Option<(&Cols, &Side)>,
     e: &Expr<'_>,
-) {
+) -> Result<(), ()> {
     debug_assert_eq!(cols.base, cols_base, "push_expr: columns at another base");
     let r = |x: Ref| match x {
         Ref::Main(i) => i,
@@ -653,8 +684,13 @@ pub fn push_expr(
             let off = if ls.is_empty() {
                 0
             } else {
-                let off = side.lvls.len() as u32;
-                side.lvls.push(ls.len() as u32);
+                let Some((off, len)) = raw_level_list(side.lvls.len(), ls.len()) else {
+                    // A failed foreign unfold can otherwise look like
+                    // a negative equality. Use the arena retry path.
+                    cols.full = true;
+                    return Err(());
+                };
+                side.lvls.push(len);
                 side.lvls.extend(ls.iter().map(lmap));
                 off
             };
@@ -708,6 +744,7 @@ pub fn push_expr(
             cols.push_h(PROJ, x, u32::try_from(f).unwrap_or(u32::MAX), j, rr, uu)
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,8 +1508,7 @@ impl<'a> Visit<'a> for Loader {
     }
     #[inline(always)]
     fn expr(&mut self, _id: u32, x: &Expr<'a>) -> Result<(), ()> {
-        push_expr(&mut self.main, &mut self.side, &mut self.lits, 0, 0, 0, &[], None, x);
-        Ok(())
+        push_expr(&mut self.main, &mut self.side, &mut self.lits, 0, 0, 0, &[], None, x)
     }
     fn open_block(&mut self, b: &BlockRef) -> bool {
         self.blocks.push(*b);
@@ -1798,7 +1834,9 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             let o = match ll_canon.get(xs) {
                 Some(&o) => o,
                 None => {
-                    let o = new_lvls.len() as u32;
+                    let o = tagged_level_offset(new_lvls.len()).ok_or_else(|| {
+                        LoadError::Decline("MAIN level list offset exceeds 30 bits".into())
+                    })?;
                     new_lvls.push(n as u32);
                     new_lvls.extend_from_slice(xs);
                     ll_canon.insert(xs.into(), o);

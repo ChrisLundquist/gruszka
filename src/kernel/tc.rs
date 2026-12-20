@@ -2952,9 +2952,8 @@ impl Worker {
         let r = match self.env.ll_canon.get(xs) {
             Some(&o) => o | LL_SIDE,
             None => {
-                let o = self.ll.len() as u32;
-                assert!(o < 0x4000_0000, "level-list pool past 2^30 words");
-                self.ll.push(xs.len() as u32);
+                let o = tagged_level_offset(self.ll.len()).expect("level-list pool past 2^30 words");
+                self.ll.push(u32::try_from(xs.len()).expect("level list longer than u32"));
                 self.ll.extend_from_slice(xs);
                 o | LL_POOL
             }
@@ -6448,8 +6447,7 @@ impl Worker {
             if blk.full {
                 return Err(());
             }
-            push_expr(blk, side, lits, lit_base, cols_base, base, &env.lvl_map, Some((&env.main, &env.side)), e);
-            Ok(())
+            push_expr(blk, side, lits, lit_base, cols_base, base, &env.lvl_map, Some((&env.main, &env.side)), e)
         });
         if self.blk.too_deep {
             // not sticky: the session's later blocks decode on their own
