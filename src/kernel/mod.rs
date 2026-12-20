@@ -173,9 +173,49 @@ fn finish(code: i32, msg: &str) -> ! {
     std::process::exit(code)
 }
 
-/// Declarations grouped by namespace (see `main`), from the canonical
-/// name chains (milestone 24); the order only steers cache reuse, any
-/// order is sound.
+/// A scheduling hint only. Look past the leading type parameters
+/// for a shared binder domain, such as a class instance. Limit the
+/// walk so a long shared telescope is not traversed for every row.
+fn domain_group(nodes: &[env::Node], mut t: u32) -> Option<u32> {
+    for _ in 0..16 {
+        let pi = nodes.get(t as usize)?;
+        if !env::is_pi(pi.kind) {
+            break;
+        }
+        if matches!(nodes.get(pi.a as usize)?.kind, env::CONST | env::APP) {
+            return Some(pi.a);
+        }
+        t = pi.b;
+    }
+    None
+}
+
+#[test]
+fn domain_group_uses_the_first_shared_nontrivial_domain() {
+    let node = |kind, a, b| env::Node { kind, a, b, ..Default::default() };
+    let mut nodes = vec![
+        node(env::SORT, 0, 0),
+        node(env::CONST, 0, 0),
+        node(env::APP, 1, 0),
+        node(env::PI, 2, 0),
+        node(env::PI, 0, 3),
+        node(env::PI, 1, 4),
+        node(env::PI, 0, 0),
+    ];
+    assert_eq!(domain_group(&nodes, 4), Some(2));
+    assert_eq!(domain_group(&nodes, 5), Some(1));
+    assert_eq!(domain_group(&nodes, 6), None);
+    // Stop on a long chain of sort binders.
+    let mut prev = 3;
+    for _ in 0..32 {
+        nodes.push(node(env::PI, 0, prev));
+        prev = nodes.len() as u32 - 1;
+    }
+    assert_eq!(domain_group(&nodes, nodes.len() as u32 - 1), None);
+}
+
+/// Group by shared binder domain when available, then by namespace
+/// for the remaining declarations. Neither key carries a typing fact.
 fn ns_order_fast(env: &env::Env, decls: impl ExactSizeIterator<Item = u32> + Clone) -> Vec<u32> {
     use susz::canon::Part;
     let nd = decls.len();
@@ -189,11 +229,20 @@ fn ns_order_fast(env: &env::Env, decls: impl ExactSizeIterator<Item = u32> + Clo
     }
     let key_of = |c: u32| -> K { match cn.part(src, c) { Part::Str(b) => K::S(b), Part::Num(k) => K::N(k) } };
     let mut groups: rustc_hash::FxHashMap<(K, Option<K>), u32> = Default::default();
+    let mut domains: rustc_hash::FxHashMap<u32, u32> = Default::default();
     let mut gid: Vec<u32> = Vec::with_capacity(nd);
     let mut chain: Vec<u32> = Vec::new();
     let mut pcs: Vec<K> = Vec::new();
     for d in decls.clone() {
         let (first, _) = env.decl_rows[d as usize];
+        if !TRACING {
+            let ty = env.consts.untraced(first).ty;
+            if let Some(key) = domain_group(env.main.n(), ty) {
+                let n = (groups.len() + domains.len()) as u32;
+                gid.push(*domains.entry(key).or_insert(n));
+                continue;
+            }
+        }
         let raw = env.consts.name(first);
         chain.clear();
         if (raw as usize) < env.st.name_canon.len() {
@@ -227,11 +276,11 @@ fn ns_order_fast(env: &env::Env, decls: impl ExactSizeIterator<Item = u32> + Clo
             1 => (ns[0], None),
             _ => (ns[0], Some(ns[1])),
         };
-        let n = groups.len() as u32;
+        let n = (groups.len() + domains.len()) as u32;
         gid.push(*groups.entry(k).or_insert(n));
     }
     // stable counting sort by group (groups in order of first appearance)
-    let ng = groups.len();
+    let ng = groups.len() + domains.len();
     let mut start = vec![0u32; ng + 1];
     for &g in &gid {
         start[g as usize + 1] += 1;
@@ -1067,12 +1116,10 @@ pub fn run() {
     let first_fail: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(u32::MAX)));
     let status: Vec<AtomicU8> = (0..nd).map(|_| AtomicU8::new(0)).collect();
     let msgs: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
-    // the order declarations are handed out in: by default grouped by
-    // namespace (first two components of the namespace; a declaration goes
-    // with the names under it), groups in order of first appearance, file
-    // order inside a group (milestone 16; SK_ORDER=ns names it too); with
-    // SK_ORDER=file in file order. The kept caches are stamped with
-    // declaration indices, so any order is sound.
+    // SK_ORDER=ns (the default) groups by binder domain or namespace.
+    // Groups follow first appearance, with file order inside each.
+    // SK_ORDER=file keeps file order throughout. The kept caches are
+    // stamped with declaration indices, so any order is sound.
     let by_namespace = match std::env::var("SK_ORDER").as_deref() {
         Ok("file") => false,
         Ok("ns") | Err(_) => true,
@@ -1645,4 +1692,20 @@ fn default_workers() -> usize {
         }
     }
     all
+}
+
+#[test]
+fn domain_and_namespace_groups_keep_distinct_ids() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/scheduling/domains.ndjson");
+    let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
+    let Ok(env) = env::load_part(&bytes, None) else { panic!("load scheduling fixture") };
+    // A, B, first (A → A), C.x, other (B → B), again (A → A), C.y.
+    // C is a namespace group introduced between two domain groups.
+    // Only plain checking brings first and again together.
+    let order = ns_order_fast(&env, 0..7);
+    if TRACING {
+        assert_eq!(order, [0, 1, 2, 3, 6, 4, 5]);
+    } else {
+        assert_eq!(order, [0, 1, 2, 5, 3, 6, 4]);
+    }
 }
