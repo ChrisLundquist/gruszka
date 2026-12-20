@@ -8,6 +8,9 @@
 #   list_good.ndjson  chars : L := cons z (cons z (... nil)), N = 1000000 conses (accepted;
 #                     milestone 45: CFSG's RG.chars, a 791 K-element List Char literal)
 #   list_bad.ndjson   the same with the innermost element of the wrong type (rejected)
+#   shared_good.ndjson  a binary tree of open expressions with a linear-size export (accepted)
+#   shared_bad.ndjson   the last branch expects the index of its sibling (rejected)
+#   proof_good.ndjson, proof_bad.ndjson  the same terms inside a theorem proof
 # usage: python3 scripts/deep_vectors.py OUTDIR
 import os, sys
 here = os.path.dirname(os.path.abspath(__file__))
@@ -78,6 +81,56 @@ def lst(n, kind, path):
     w.defn(nm("chars"), cL, body, h={"regular": 1})
     w.save(path)
 
+def shared(depth, bad, proof, path):
+    w = W()
+    x = w.name("x")
+    def ax(name, ty):
+        n = w.name(name)
+        w.axiom(n, ty)
+        return w.const(n)
+
+    ty = w.sort(w.succ(0))
+    A = ax("A", ty)
+    a, b = ax("a", A), ax("b", A)
+    z, outer = w.bvar(0), w.bvar(1)
+    family = ax("P", w.pi(x, A, ty))
+    mk = ax("mk", w.pi(x, A, w.app(family, z)))
+    take = ax("take", w.pi(x, A, w.pi(x, w.app(family, z), A)))
+    pair = ax("pair", w.pi(x, A, w.pi(x, A, A)))
+    # node x left right : P x
+    node = ax("node", w.pi(x, A, w.pi(x, A, w.pi(x, A, w.app(family, w.bvar(2))))))
+
+    def bind(value, body):
+        return w.ex(letE={"name": x, "type": A, "value": value, "body": body, "nondep": False})
+
+    # Both branches refer to the same child term under different bindings.
+    # Reading the parent keeps each let open. Beyond it only the newest
+    # binding matters, so there are two distinct child contexts per level.
+    child = w.app(mk, z)
+    def body(index, child):
+        use = w.app(w.app(take, index), child)
+        return w.app(w.app(pair, outer), use)
+
+    for level in range(depth):
+        # Use one expression id in both contexts. Separate copies let
+        # the direct cache keep both results without a used-entries hit.
+        common = body(z, child)
+        other = body(a, child) if bad and level == depth - 1 else common
+        child = w.app(w.app(w.app(node, z), bind(a, common)), bind(b, other))
+    term = bind(a, w.app(w.app(take, z), child))
+    if proof:
+        # Wrapping the same shape as a theorem exercises proof-block
+        # terms. The definition variant stays in MAIN.
+        goal = ax("Goal", w.sort(0))
+        consume = ax("consume", w.pi(x, A, goal))
+        w.thm(w.name("probe"), goal, w.app(consume, term))
+    else:
+        w.defn(w.name("probe"), A, term)
+    w.save(path)
+
+for prefix, proof in [("shared", False), ("proof", True)]:
+    shared(256, False, proof, os.path.join(outd, prefix + "_good.ndjson"))
+    shared(256, True, proof, os.path.join(outd, prefix + "_bad.ndjson"))
 lets(300000, os.path.join(outd, "lets_bad.ndjson"))
 lst(1000000, "good", os.path.join(outd, "list_good.ndjson"))
 lst(1000000, "bad", os.path.join(outd, "list_bad.ndjson"))
