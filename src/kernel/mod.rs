@@ -319,57 +319,47 @@ fn plan_index(ix: &susz::index::Index<'_>, at: u64, names: &[String]) -> Result<
         .collect();
     let mut hit = vec![false; asks.len()];
     let mut by_decl: rustc_hash::FxHashMap<u32, Vec<Vec<u8>>> = Default::default();
-    if asks.iter().all(|a| !a.2) {
-        // The INDEX is ordered by encoded bytes, not dotted strings.
-        // Mark every spelling of the same key, but check its record once.
-        let mut exact: Vec<_> = asks.iter().enumerate().map(|(j, a)| (a.1.as_slice(), j)).collect();
-        exact.sort_unstable();
-        let mut groups = exact.chunk_by(|a, b| a.0 == b.0);
-        let mut found = |group: &[(&[u8], usize)], d| {
-            for &(_, j) in group {
-                hit[j] = true;
-            }
-            by_decl.entry(d).or_default().push(group[0].0.to_vec());
-        };
-        if ix.expanded() {
-            // Binary search is available while the expanded keys fit.
-            for group in groups {
-                if let Some(d) = ix.find(group[0].0) {
-                    found(group, d);
+    // Compare encoded keys throughout. At equal keys the exact requests
+    // come first, since "A.*" must not match A itself.
+    let mut sorted: Vec<_> = asks.iter().enumerate().map(|(j, a)| (a.1.as_slice(), a.2, j)).collect();
+    sorted.sort_unstable();
+    if ix.expanded() && sorted.iter().all(|q| !q.1) {
+        for group in sorted.chunk_by(|a, b| a.0 == b.0) {
+            let key = group[0].0;
+            if let Some(d) = ix.find(key) {
+                for &(_, _, j) in group {
+                    hit[j] = true;
                 }
+                by_decl.entry(d).or_default().push(key.to_vec());
             }
-        } else {
-            // A capped INDEX would scan once per find. Merge the sorted
-            // requests with one walk of the already validated table.
-            let mut next = groups.next();
-            let _ = ix.try_for_each(|k, d| {
-                while let Some(group) = next {
-                    if group[0].0 > k {
-                        return Ok(());
-                    }
-                    next = groups.next();
-                    if group[0].0 == k {
-                        found(group, d);
-                        return Ok(());
-                    }
-                }
-                Err(())
-            });
         }
     } else {
-        let _ = ix.try_for_each(|k, d| -> Result<(), ()> {
-            let mut any = false;
-            for (j, (_, key, under)) in asks.iter().enumerate() {
-                let yes = if *under { k.len() > key.len() && k.starts_with(key) } else { k == key.as_slice() };
-                if yes {
-                    hit[j] = true;
-                    any = true;
+        // Merge with one scan of the validated, strictly increasing INDEX.
+        // The first key greater than a requested prefix either starts its
+        // interval or proves it empty. Overlapping prefixes are nested, so
+        // only the shortest active one needs to survive the current key.
+        let mut pending = sorted.into_iter().peekable();
+        let mut active: Option<&[u8]> = None;
+        let _ = ix.try_for_each(|k, d| {
+            active = active.filter(|p| k.starts_with(p));
+            let mut any = active.is_some();
+            while let Some(&(key, under, j)) = pending.peek() {
+                if key > k || (under && key == k) {
+                    break;
                 }
+                pending.next();
+                if under && k.starts_with(key) {
+                    active.get_or_insert(key);
+                } else if key != k {
+                    continue;
+                }
+                hit[j] = true;
+                any = true;
             }
             if any {
                 by_decl.entry(d).or_default().push(k.to_vec());
             }
-            Ok(())
+            if active.is_none() && pending.peek().is_none() { Err(()) } else { Ok(()) }
         });
     }
     let miss: Vec<&str> = asks.iter().zip(&hit).filter(|(_, h)| !**h).map(|(a, _)| a.0).collect();
@@ -403,9 +393,15 @@ fn subset_targets_follow_encoded_order_and_keep_missing_names_in_request_order()
         }
         let err = plan(&["zoo", "last", "zero", "A", "zoo", "missing"]).err().unwrap();
         assert_eq!(err, (2, "declined: not found: zoo, zero, zoo, missing: the file's INDEX declares no such name".into()));
-        let (part, targets) = plan(&["good.*", "good", "good.twice"]).unwrap();
+        let (part, targets) = plan(&["good.*", "good", "good.*", "good.twice"]).unwrap();
         assert_eq!(targets, [2, 7]);
         assert_eq!(part.marks[&7].1, [susz::index::key_of_dotted("good.twice")]);
+        assert_eq!(plan(&["good.*"]).unwrap().1, [7]);
+        // The outer prefix finds good.twice, but the nested wildcard
+        // has no descendants. Neither the exact name nor the first
+        // unrelated key after the interval may mark that wildcard.
+        let err = plan(&["good.twice.*", "good.*", "good.twice", "A.*"]).err().unwrap();
+        assert_eq!(err, (2, "declined: not found: good.twice.*, A.*: the file's INDEX declares no such name".into()));
     }
 }
 
