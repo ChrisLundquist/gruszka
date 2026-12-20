@@ -111,54 +111,12 @@ for f in fin swap finAfterGood swapAfterGood idTwoAfterGood; do
   s="$tmp/$f.susz"
   pack "$P/tests/export/illtyped/$f.ndjson" "$s" || { echo "FAIL cannot pack $f.ndjson"; fail=1; continue; }
   "$BIN" "$s" 1 >"$tmp/full" 2>&1
+  rc=$?
+  [ "$rc" = 1 ] || { echo "FAIL $f: full check exited $rc, expected 1"; fail=1; continue; }
   name=$(tail -1 "$tmp/full" | sed -nE 's/^rejected: ([^:]+): .*/\1/p')
   [ -n "$name" ] || { echo "FAIL $f: the full check names no declaration"; fail=1; continue; }
   run 1 "^$(tail -1 "$tmp/full" | sed 's/[].[*^$()+?{}|\\]/\\&/g')\$" --only "$name" "$s"
 done
-# the sweep over the adversarial vectors
-n_sweep=0 n_skip=0 n_trust=0 n_other=0 n_built=0
-for f in "$D"/tests/adv/bad_*.ndjson; do
-  b=$(basename "$f" .ndjson)
-  s="$tmp/$b.susz"
-  pack "$f" "$s" || { n_skip=$((n_skip + 1)); continue; }
-  full=$("$CAP" 2000 20 "$BIN" "$s" 1 2>/dev/null | tail -1)
-  x=$(printf '%s\n' "$full" | sed -nE 's/^rejected: ([^: ]+): .*/\1/p')
-  keys=$(python3 -I "$IB" keys "$s")
-  if [ -z "$x" ] || ! printf '%s\n' "$keys" | grep -qxF "$x"; then
-    n_skip=$((n_skip + 1)); continue
-  fi
-  n_sweep=$((n_sweep + 1))
-  # the rejected declaration asked for: rejected at it (declined when it
-  # is unsafe or partial, which a subset check does not check)
-  r=$("$CAP" 2000 20 "$BIN" --only "$x" "$s" 1 2>/dev/null | tail -1)
-  case "$r" in
-    "rejected: $x: "*) skipped=0;;
-    "declined: $x is unsafe or partial, which Gruszka does not check") skipped=1;;
-    "declined: not found: "*) n_sweep=$((n_sweep - 1)); n_skip=$((n_skip + 1)); continue;;
-    *) echo "FAIL sweep $b: --only $x: $r (full: $full)"; fail=1; continue;;
-  esac
-  last=$(printf '%s\n' "$keys" | tail -1)
-  [ -n "$last" ] && [ "$last" != "$x" ] || continue
-  # X's INDEX kind: 0 axiom, 1 definition, 2 theorem, 3 opaque, 4
-  # quotient, 5 inductive, 6 theorem with a proof block
-  kind=$(python3 -I "$IB" kindof "$s" "$x")
-  for w in 1 4; do
-    # (5 s: an admitted ill-typed definition may make a reduction run
-    # forever, as in Pestka: bad_omega_first)
-    r=$("$CAP" 2000 5 "$BIN" --only "$last" "$s" $w 2>/dev/null | tail -1)
-    case "$r" in
-      "rejected: $x: "*) [ $w = 1 ] && case "$kind" in 4|5) n_built=$((n_built + 1));; esac;;
-      checked:*)
-        # only through a declaration admitted unchecked or skipped
-        case "$skipped$kind:$full" in
-          *": universe parameters named twice") echo "FAIL sweep $b w$w: --only $last checked past $x: $r"; fail=1;;
-          1*|0[01236]:*) [ $w = 1 ] && n_trust=$((n_trust + 1));;
-          *) echo "FAIL sweep $b w$w: --only $last checked, but $x (kind $kind) is checked before the last target: $r"; fail=1;;
-        esac;;
-      *) [ $w = 1 ] && { n_other=$((n_other + 1)); echo "note sweep $b: full $full; --only $last: $r"; };;
-    esac
-  done
-done
-echo "sweep: $n_sweep vectors (skipped $n_skip: no named rejection, or a name INDEX keys differently); --only LAST: $n_built rejected at an earlier inductive block or quotient, $n_trust checked through a declaration admitted unchecked or skipped, $n_other another verdict"
+bash "$D/tests/only/sweep.sh" "$BIN" "$SUSZ" || fail=1
 echo "ONLYDONE bad=$fail"
-exit $fail
+exit "$fail"
