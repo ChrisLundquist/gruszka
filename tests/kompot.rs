@@ -111,3 +111,51 @@ fn a_sample_of_zero_traps_nothing_and_a_full_one_traps_every_carried_declaration
         let _ = std::fs::remove_file(f);
     }
 }
+
+/// The identity on P x shares the second binder's domain with its type
+/// in one export and repeats it at a different expression id in the other.
+/// A different result or binder family Q must invalidate the trace.
+#[test]
+fn carry_across_changes_in_binder_sharing() {
+    let pack = |name: &str| {
+        let path = format!("{}/tests/adv/{name}.ndjson", env!("CARGO_MANIFEST_DIR"));
+        susz::pack::pack_to_vec(&path, &susz::pack::Options { threads: 1 }).unwrap().0
+    };
+    let shared = pack("good_kompot_shared_domain");
+    let copied = pack("good_kompot_copied_domain");
+    assert_ne!(shared, copied);
+    let src = tmp("binder.susz");
+    let dst = tmp("binder-next.susz");
+    let k = tmp("binder.kompot");
+    let k2 = tmp("binder-next.kompot");
+    for (before, after, bad) in [
+        (&shared, &copied, "bad_kompot_copied_domain"),
+        (&copied, &shared, "bad_kompot_shared_domain"),
+    ] {
+        std::fs::write(&src, before).unwrap();
+        let (rc, out, err) = run(&["--brew", &k, &src, "1"]);
+        assert_eq!(rc, 0, "{out}{err}");
+        let original = susz::kompot::Kompot::read(&std::fs::read(&k).unwrap()).unwrap();
+        for (target, changed) in [(after, false), (&pack(bad), true)] {
+            std::fs::write(&dst, target).unwrap();
+            let (next, stats) = susz::carry::carry(before, &original, target, 1).unwrap();
+            // The three axioms always carry. Only an unchanged probe can carry.
+            let n = if changed { 3 } else { 4 };
+            assert_eq!((stats.carried, stats.carried_trace), (n, n));
+            std::fs::write(&k2, next.to_bytes()).unwrap();
+            let sample = if changed { "0" } else { "4" };
+            let (rc, out, err) = run(&["--drink", &k2, "--kompot-sample", sample, &dst, "1"]);
+            if changed {
+                assert_eq!(rc, 1, "{out}{err}");
+                assert!(out.starts_with("rejected: probe:"), "{out}");
+            } else {
+                assert_eq!(rc, 0, "{out}{err}");
+                assert!(out.contains("4 checked, 0 carried from"), "{out}");
+                assert!(err.contains("allow-lists of 4 declarations"), "{err}");
+            }
+        }
+    }
+    for path in [src, dst, k, k2] {
+        let _ = std::fs::remove_file(path);
+    }
+}
