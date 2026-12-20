@@ -1490,8 +1490,39 @@ struct Loader {
     file_lvls: Vec<Level>,
     consts: Vec<ConstInfo>,
     decl_rows: Vec<(u32, u32)>,
-    decl_dup: Vec<bool>,
     block_count: u32,
+}
+
+// Distinct raw name ids can denote the same universe parameter.
+// Check once, when the canonical names are available. Reuse the
+// scratch space and avoid a quadratic scan of long parameter lists.
+fn repeated_param(params: &[u32], canon: &[u32], scratch: &mut Vec<u32>) -> bool {
+    let name = |&p: &u32| canon[p as usize];
+    match params {
+        [] | [_] => false,
+        [a, b] => name(a) == name(b),
+        _ => {
+            scratch.clear();
+            scratch.extend(params.iter().map(name));
+            scratch.sort_unstable();
+            scratch.windows(2).any(|p| p[0] == p[1])
+        }
+    }
+}
+
+#[test]
+fn duplicate_universe_parameters_use_canonical_names() {
+    let mut canon: Vec<u32> = (0..4097).collect();
+    canon[4096] = 3;
+    let mut scratch = Vec::new();
+    let mut ps: Vec<u32> = (0..4096).rev().collect();
+    assert!(!repeated_param(&ps, &canon, &mut scratch));
+    ps.push(4096);
+    assert!(repeated_param(&ps, &canon, &mut scratch));
+    assert!(!repeated_param(&[4096, 1, 2], &canon, &mut scratch));
+    assert!(repeated_param(&[3, 4096], &canon, &mut scratch));
+    assert!(repeated_param(&[2, 1, 2], &canon, &mut scratch));
+    assert!(!repeated_param(&[3], &canon, &mut scratch));
 }
 
 fn params(h: &susz::read::Head<'_>) -> Box<[u32]> {
@@ -1520,12 +1551,6 @@ impl<'a> Visit<'a> for Loader {
         let mut push = |name: u32, lp: Box<[u32]>, ty: u32, group: u8, kind: CKind| {
             self.consts.push(ConstInfo { name, lparams: lp, ty, decl: index, group, kind });
         };
-        let mut dup = false;
-        let mut check_dup = |h: &susz::read::Head<'_>| {
-            let v: Vec<u32> = h.params.iter().collect();
-            v
-        };
-        let _ = &mut check_dup;
         let all = |ids: &susz::read::Ids<'_>| ids.iter().collect::<Vec<_>>().into_boxed_slice();
         match d {
             Decl::Axiom { head, is_unsafe } => {
@@ -1611,21 +1636,8 @@ impl<'a> Visit<'a> for Loader {
                 }
             }
         }
-        // duplicate universe params (raw ids; recheck canonically later);
-        // milestone 27: on the rows' own lists (no copy per head)
-        for c in &self.consts[first as usize..] {
-            let h = &c.lparams;
-            for i in 0..h.len() {
-                for j in 0..i {
-                    if h[i] == h[j] {
-                        dup = true;
-                    }
-                }
-            }
-        }
         let n = self.consts.len() as u32 - first;
         self.decl_rows.push((first, n));
-        self.decl_dup.push(dup);
         Ok(())
     }
 }
@@ -1842,7 +1854,6 @@ fn load_into<'f>(
         file_lvls: Vec::with_capacity(cap(nl)),
         consts: Vec::new(),
         decl_rows: Vec::new(),
-        decl_dup: Vec::new(),
         block_count: 0,
     };
     let failed = |f: susz::read::Failure| {
@@ -1978,27 +1989,21 @@ fn load_into<'f>(
     }
     // Constant rows by canonical name (declared names are unique by the format).
     let mut row_of_canon: Vec<u32> = vec![NONE; st.canon.pre.len()];
+    let mut decl_dup = vec![false; ld.decl_rows.len()];
+    let mut scratch = Vec::new();
     for (i, c) in ld.consts.iter().enumerate() {
         let k = st.name_canon[c.name as usize] as usize;
         if k >= row_of_canon.len() {
             row_of_canon.resize(k + 1, NONE);
         }
         row_of_canon[k] = i as u32;
-    }
-    // duplicate universe params by value
-    let mut decl_dup = ld.decl_dup;
-    for (d, &(first, n)) in ld.decl_rows.iter().enumerate() {
-        for r in first..first + n {
-            let lp = &ld.consts[r as usize].lparams;
-            for i in 0..lp.len() {
-                for j in 0..i {
-                    if st.name_canon[lp[i] as usize] == st.name_canon[lp[j] as usize] {
-                        decl_dup[d] = true;
-                    }
-                }
-            }
+        // An inductive declaration has several heads. A duplicate
+        // within any one of them invalidates the whole declaration.
+        if repeated_param(&c.lparams, &st.name_canon, &mut scratch) {
+            decl_dup[c.decl as usize] = true;
         }
     }
+    drop(scratch);
     let find = |path: &[&str]| -> u32 {
         let mut c = susz::canon::ANON;
         for s in path {
@@ -2314,7 +2319,7 @@ fn proof_block_indices_skip_shared_main_proofs() {
     let mut input = file.main();
     let mut ld = Loader {
         main: region().main_cols(0), side: Side::new(), lits: vec![], file_lvls: vec![],
-        consts: vec![], decl_rows: vec![], decl_dup: vec![], block_count: 0,
+        consts: vec![], decl_rows: vec![], block_count: 0,
     };
     let mut main_proof = false;
     while let Some(event) = input.next() {
