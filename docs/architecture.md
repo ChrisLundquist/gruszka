@@ -1157,10 +1157,14 @@ matchers and rule fires by constant.
   recursor of a structure (`Fin.rec` in `List.get._f`'s match on the index),
   which reduces without its major in whnf. Such a recursor at the root of the
   form, eliminating into every sort, waiting on a variable, is now split too:
-  its guard only forces the slot, as the recursor's rule forces its major
-  before structure eta, and takes the branch when that is a constructor
-  application (then the rule reads its fields, as iota does); anything else
-  unfolds as before. `List.get._f` takes the list, the `Fin` and the index
+  the guard forces the slot without asking for its weak head normal form.
+  If it sees neither a constructor application nor a literal, it uses the
+  recursor recorded at the split to try the same structure eta expansion
+  as `rec_rule`. During derivation it skips this expansion on symbolic
+  arguments. The guard still checks the constructor, levels and argument
+  count. It binds the parameters and fields for the branch and keeps the
+  original slot for other occurrences. A miss unfolds the call as before.
+  `List.get._f` takes the list, the `Fin` and the index
   literal in one fire per cell, where it fired on the list and then took
   `Fin.rec` and `Nat.casesOn` itself.
 - *Derivations stop at Nat operations (`SK_RULE_NATSTOP=0` in knobs:

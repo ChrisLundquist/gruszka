@@ -56,11 +56,10 @@ enum Node {
     Leaf(Option<u32>),
     /// the slot whose whnf picks the branch, the branches' range
     Split { slot: u16, start: u32, len: u16 },
-    /// a slot whose recursor is a structure's (one branch): the slot is
-    /// only forced, as the recursor's rule forces its major before structure
-    /// eta; a constructor application takes the branch, anything else (which
-    /// the kernel would expand by eta) unfolds as before
-    Eta { slot: u16, branch: u32 },
+    /// A structure recursor guards this slot. Keep its row to apply
+    /// the same structure eta test as rec_rule before looking for the
+    /// constructor. The major need not have a weak head normal form.
+    Eta { slot: u16, branch: u32, rec: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -560,7 +559,7 @@ impl Worker {
             if len != 1 {
                 return Ok(None);
             }
-            return Ok(Some(self.rule_node(Node::Eta { slot: s as u16, branch: start })));
+            return Ok(Some(self.rule_node(Node::Eta { slot: s as u16, branch: start, rec: rrow })));
         }
         Ok(Some(self.rule_node(Node::Split { slot: s as u16, start, len })))
     }
@@ -806,9 +805,16 @@ impl Worker {
                     let _ = n0;
                     node = br.node;
                 }
-                Node::Eta { slot, branch } => {
+                Node::Eta { slot, branch, rec } => {
                     let br = self.rl.branches[branch as usize];
-                    let x = self.force(bind[slot as usize])?;
+                    let mut x = self.force(bind[slot as usize])?;
+                    // During derivation the slots are symbolic. Leave
+                    // their types alone, and let literals unfold as before.
+                    if !self.rl.deriving && !matches!(self.val(x), Val::Lit(_)) && !self.is_ctor_app_only(x) {
+                        if let Some(ind) = self.env.rec_major(&self.tr, rec) {
+                            x = self.to_ctor_when_structure(rec, ind, x)?;
+                        }
+                    }
                     let Some((crow, cllr, spine)) = self.const_head(x) else { break };
                     let Some(cargs) = self.app_args(spine) else { break };
                     if self.canon_of_row(crow) != br.canon || cargs.len() != br.nargs as usize || (cllr != br.llr && self.ll_get(cllr) != self.ll_get(br.llr)) {
