@@ -1841,10 +1841,53 @@ fn used_entry_ids_do_not_wrap() {
     assert_eq!(w.uenv_next, u32::MAX);
 }
 
+#[test]
+fn colliding_applications_preserve_the_term_and_check_mode() {
+    let mut w = rollback_worker();
+    // Both front tables now have just one usable slot. The terms
+    // have the same function, environment and level substitution.
+    w.dmm.cdm = 0;
+    w.dmm.ifr = 0;
+    w.p1_active = true;
+    let var = |i| (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == i).unwrap();
+    let (z, o) = (var(0), var(1));
+    let prop = w.blk.base + w.blk.len() as u32;
+    w.blk.push(SORT, ZERO, 0, 0, 0, 0);
+    let pi = prop + 1;
+    w.blk.push(PI, prop, prop, 0, 0, 0);
+    let good = pi + 1;
+    w.blk.push(APP, o, z, 0, 2, 3);
+    let bad = good + 1;
+    w.blk.push(APP, o, o, 0, 2, 2);
+    let ty = w.intern(Val::Sort(ZERO)).unwrap();
+    let fun = w.pi_value(pi, EMPTY, 0).unwrap();
+    let f = w.fresh(fun).unwrap();
+    let p = w.fresh(ty).unwrap();
+    let under_f = w.push_env(f, EMPTY);
+    let env = w.push_env(p, under_f);
+
+    // f p and f f can both be built as values. Only f p type checks.
+    let fp = w.thunk(good, env, 0).unwrap();
+    let ff = w.thunk(bad, env, 0).unwrap();
+    assert_ne!(fp, ff);
+    assert_eq!(w.thunk(good, env, 0).unwrap(), fp);
+    // A checked pass must replace the unchecked entry. Debug builds
+    // recompute front hits, so the verdict alone can hide a stale hit.
+    assert_eq!(w.infer_full(good, env, 0, false), Ok(ty));
+    assert_eq!(w.ifr[0][5], NONE);
+    assert_eq!(w.infer_full(good, env, 0, true), Ok(ty));
+    assert_eq!(w.ifr[0][0], good);
+    assert_eq!(w.ifr[0][5], w.cur_lp);
+    assert_eq!(w.infer_full(bad, env, 0, false), Ok(ty));
+    assert_eq!(w.ifr[0][0], bad);
+    assert_eq!(w.ifr[0][5], NONE);
+    assert_eq!(w.infer_full(bad, env, 0, true), Err(Stop::Reject));
+}
+
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 8 workers), even when
+    // worker its own pair of block arenas (room for 9 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
@@ -1853,7 +1896,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 8).unwrap();
+        region().layout(env.main.len(), 9).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
