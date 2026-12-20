@@ -5747,6 +5747,20 @@ impl Worker {
         if self.ll_get(llr).len() != self.ci(row).lparams.len() {
             return Ok(None);
         }
+        // A recursive call used as a function can be applied many
+        // times. Look for the exact call through the major premise.
+        // A miss creates neither a prefix value nor a new reduction.
+        let mut save = None;
+        if self.rplan_on && elims.len() > major_idx + 1
+            && let Ok(p) = self.sp.find(&self.vals, Head::Const(row, llr), EMPTY, &elims[..=major_idx])
+        {
+            let f = self.memo_at(p).core_get(false);
+            if f == NONE {
+                save = Some(p);
+            } else if self.is_lam_val(f) {
+                return Ok(Some(self.apply_elims(f, &elims[major_idx + 1..])?));
+            }
+        }
         let Some((ri, fields)) = self.rec_rule(row, elims[major_idx])? else { return Ok(None) };
         let CKind::Rec { rules, .. } = &self.rci(row).kind else { unreachable!() };
         let rhs = rules[ri].2;
@@ -5786,8 +5800,26 @@ impl Worker {
                         }
                     }
                 }
-                xs.extend_from_slice(&args[pre + fields.len()..]);
                 let h = args[plan.head as usize];
+                // Only split a beta step when the prefix itself ends in
+                // a lambda. This is already a full core normal form.
+                if let Some(p) = save
+                    && let Val::Clo { mut term, .. } = self.val(h)
+                {
+                    for _ in &xs {
+                        if !is_lam(self.tk(term)) {
+                            break;
+                        }
+                        term = self.tb(term);
+                    }
+                    if is_lam(self.tk(term)) {
+                        let f = self.apply_many(h, &xs)?;
+                        debug_assert!(self.is_lam_val(f));
+                        self.memo_w(p).core_set(false, f);
+                        return Ok(Some(self.apply_elims(f, &elims[major_idx + 1..])?));
+                    }
+                }
+                xs.extend_from_slice(&args[pre + fields.len()..]);
                 let r = self.apply_many(h, &xs)?;
                 return Ok(Some(self.apply_elims(r, &elims[k..])?));
             }
