@@ -2220,6 +2220,12 @@ impl Worker {
     // is its default as a constant (the switch is not read), so the hot paths
     // test nothing; `cargo build --features knobs` reads them as before.
 
+    /// Holding more than twice the literal threshold for opening regions
+    /// makes sharing neighbouring work more likely to raise the peak.
+    pub(super) fn large_literal_session(&self) -> bool {
+        self.reg_lit_at != 0 && self.wlit_bytes > self.reg_lit_at.saturating_mul(2)
+    }
+
     /// Bytes used by the session's tables (entries, not room: tables keep
     /// their room across sessions).
     fn sess_bytes(&self) -> usize {
