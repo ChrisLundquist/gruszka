@@ -5139,27 +5139,32 @@ impl Worker {
             Ok(Some(self.apply(f, p)?))
         }
     }
-    /// String literal to `String.ofList [Char.ofNat c, ...]`.
-    pub fn str_lit_expand(&mut self, s: &str) -> R<Option<V>> {
-        let k = self.env.known;
-        let (ol, nil, cons, ch, chn) = (
-            self.kvis(18),
-            self.kvis(20),
-            self.kvis(21),
-            self.kvis(22),
-            self.kvis(23),
-        );
-        if [ol, nil, cons, ch, chn].contains(&NONE) {
-            return decline("string literal expansion needs String.ofList, List, Char and Char.ofNat declared before");
+    /// The constants of a string literal's expansion: String.ofList,
+    /// List.nil, List.cons, Char and Char.ofNat. They are used like
+    /// written ones (declared before, usable by the declaration), and
+    /// only at the built-ins' types is the expansion a well-typed String
+    /// (`Known::string_expand_ok`). The one check behind the literal's
+    /// type (`lit_type`) and its expansion; the inner `Err` says what is
+    /// missing.
+    fn str_lit_consts(&mut self) -> R<Result<[u32; 5], &'static str>> {
+        let rows = [self.kvis(18), self.kvis(20), self.kvis(21), self.kvis(22), self.kvis(23)];
+        if rows.contains(&NONE) {
+            return Ok(Err("a string literal needs String.ofList, List.nil, List.cons, Char and Char.ofNat declared before it"));
         }
-        // the expansion's constants are used like written ones, and only
-        // the built-ins' shapes make it a String
-        for r in [ol, nil, cons, ch, chn] {
+        for r in rows {
             self.check_safety(r)?;
         }
-        if !k.string_expand_ok {
-            return decline("string literal expansion needs String.ofList, List, Char and Char.ofNat of the built-ins' types");
+        if !self.env.known.string_expand_ok {
+            return Ok(Err("String.ofList, List.nil, List.cons, Char and Char.ofNat are not the built-ins a string literal needs"));
         }
+        Ok(Ok(rows))
+    }
+    /// String literal to `String.ofList [Char.ofNat c, ...]`.
+    pub fn str_lit_expand(&mut self, s: &str) -> R<Option<V>> {
+        let [ol, nil, cons, ch, chn] = match self.str_lit_consts()? {
+            Ok(rows) => rows,
+            Err(why) => return decline(why),
+        };
         let l0 = self.ll_intern(&[ZERO]);
         let chv = self.mk_const(ch, LL_EMPTY)?;
         let nilc = self.mk_const(nil, l0)?;
@@ -8045,6 +8050,13 @@ impl Worker {
     /// one written (issue #5). It must be declared before, usable by the
     /// declaration (`check_safety`) and the built-in inductive
     /// (`Known::nat_ok`, `string_ok`), as the literal stands for one.
+    ///
+    /// `string_ok` says nothing of String's constructors, so a string
+    /// literal is a String only as its expansion (`str_lit_expand`), a
+    /// term the file could have written. Its type therefore asks for the
+    /// expansion's constants, declared before and of the built-ins'
+    /// whole types (`str_lit_consts`). Without them the literal would be an element of whatever
+    /// inductive type the file names String, an empty one included.
     fn lit_type(&mut self, nat: bool) -> R<V> {
         let name = if nat { "Nat" } else { "String" };
         let r = self.kvis(if nat { 0 } else { 17 });
@@ -8055,6 +8067,11 @@ impl Worker {
         let k = self.env.known;
         if !(if nat { k.nat_ok } else { k.string_ok }) {
             return reject(format!("{name} is not the built-in inductive type a literal needs"));
+        }
+        if !nat {
+            if let Err(why) = self.str_lit_consts()? {
+                return reject(why);
+            }
         }
         self.mk_const(r, LL_EMPTY)
     }

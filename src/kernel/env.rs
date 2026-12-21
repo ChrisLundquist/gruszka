@@ -1233,7 +1233,9 @@ pub struct Known {
     /// `String` is an inductive `String : Type`: a string literal's type
     pub string_ok: bool,
     /// `String.ofList : List.{0} Char → String`, `Char.ofNat : Nat →
-    /// Char` and List's constructors: a string literal's expansion
+    /// Char`, `List.nil.{u} : {α : Type u} → List α` and `List.cons.{u} :
+    /// {α : Type u} → α → List α → List α`: a string literal's expansion
+    /// is well typed, and a String
     pub string_expand_ok: bool,
 }
 
@@ -2041,9 +2043,54 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             && canon_at(x.a) == list
             && is_const(x.b, ch)
     };
-    let list_ctor = |c: u32| {
+    // List's constructors at their whole types, over their one universe
+    // parameter: `List.nil.{u} : {α : Type u} → List.{u} α` and
+    // `List.cons.{u} : {α : Type u} → α → List.{u} α → List.{u} α`.
+    // The expansion applies them to `Char` (and a head and a tail) and
+    // nothing else, so any other type (`nil : {α : Type u} → False →
+    // List α`) would leave it ill-typed, and the literal an element of a
+    // String that may be empty.
+    let list_ctor = |c: u32, cons: bool| {
         row(c).is_some_and(|ci| {
-            ci.lparams.len() == 1 && matches!(ci.kind, CKind::Ctor { induct, .. } if st.name_canon[induct as usize] == list)
+            let [u] = ci.lparams[..] else { return false };
+            let Some(&p) = lvl_intern.get(&(4, st.name_canon[u as usize], 0)) else { return false };
+            let Some(&succ_p) = lvl_intern.get(&(1, p, 0)) else { return false };
+            let var = |t: u32, i: u32| n[t as usize].kind == BVAR && n[t as usize].a == i;
+            // `List.{u} α`, α the variable `i`
+            let list_of = |t: u32, i: u32| {
+                let x = n[t as usize];
+                if x.kind != APP {
+                    return false;
+                }
+                // the head is read only once `t` is known to be an application
+                let f = n[x.a as usize];
+                f.kind == CONST
+                    && f.b != 0
+                    && side.lvls[f.b as usize] == 1
+                    && side.lvls[f.b as usize + 1] == p
+                    && canon_at(x.a) == list
+                    && var(x.b, i)
+            };
+            let t = n[ci.ty as usize];
+            // `{α : Type u} →`
+            if list == NONE
+                || !matches!(ci.kind, CKind::Ctor { induct, .. } if st.name_canon[induct as usize] == list)
+                || !is_pi(t.kind)
+                || n[t.a as usize].kind != SORT
+                || n[t.a as usize].a != succ_p
+            {
+                return false;
+            }
+            if !cons {
+                return list_of(t.b, 0);
+            }
+            // each child is read only once its parent is known to be a Pi
+            let head = n[t.b as usize];
+            if !is_pi(head.kind) || !var(head.a, 0) {
+                return false;
+            }
+            let tail = n[head.b as usize];
+            is_pi(tail.kind) && list_of(tail.a, 1) && list_of(tail.b, 2)
         })
     };
     known.string_expand_ok = known.string_ok
@@ -2051,8 +2098,8 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         && plain_type(ch).is_some()
         && typed(known.string_of_list, &|t| is_arrow(t, &is_list_char, &|t| is_const(t, string)))
         && typed(known.char_of_nat, &|t| is_arrow(t, &is_nat, &|t| is_const(t, ch)))
-        && list_ctor(known.list_nil)
-        && list_ctor(known.list_cons);
+        && list_ctor(known.list_nil, false)
+        && list_ctor(known.list_cons, true);
     if !known.nat_ok {
         known.nat_zero_lit = NONE;
         known.nat_succ_lit = NONE;

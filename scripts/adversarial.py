@@ -1676,3 +1676,123 @@ lhs = w.app(cQ, w.app(w.const(S), w.ex(natVal="0")))
 w.thm(w.name("bad"), w.pi(h, lhs, w.app(cQ, w.ex(natVal="1"))), w.lam(h, lhs, w.bvar(0)))
 w.save(f"{out}/bad_issue5_nat_succ_not_ctor.ndjson")
 print("issue 5 literal vectors written")
+# ---- a string literal is a String only as its expansion
+# `String.ofList [Char.ofNat c, ...]`: without those constants, declared
+# before and of the built-ins' types, the literal would be an element of
+# whatever inductive type the file names String.
+def string_only(with_ctor, forged=False):
+    # inductive String : Type, with no constructor or with
+    # String.mk : False → String; bad : False := String.rec ... "x"
+    # forged: the expansion's names are declared, as axioms of type Prop
+    w, prop, f = base(); cF = w.const(f)
+    one = w.succ(0); ty = w.sort(one)
+    u = w.name("u"); lu = lvl_param(w, u)
+    S = w.name("String"); mk = w.name("mk", pre=S); rec = w.name("rec", pre=S)
+    h = w.name("h"); mo = w.name("motive"); t = w.name("t"); mkb = w.name("mk")
+    cS = w.const(S); cMk = w.const(mk)
+    if forged:
+        L = w.name("List"); C = w.name("Char")
+        for nm in (w.name("nil", pre=L), w.name("cons", pre=L), C, w.name("ofNat", pre=C), w.name("ofList", pre=S)):
+            w.axiom(nm, prop)
+    mk_ty = w.pi(h, cF, cS)
+    mot_ty = w.pi(t, cS, w.sort(lu))
+    minor_ty = w.pi(h, cF, w.app(w.bvar(1), w.app(cMk, w.bvar(0))))
+    major = lambda depth: w.pi(t, cS, w.app(w.bvar(depth), w.bvar(0)))
+    if with_ctor:
+        rec_ty = w.pi(mo, mot_ty, w.pi(mkb, minor_ty, major(2)), "implicit")
+        rhs = w.lam(mo, mot_ty, w.lam(mkb, minor_ty, w.lam(h, cF, w.app(w.bvar(1), w.bvar(0)))))
+        ctors = [{"cidx": 0, "induct": S, "isUnsafe": False, "levelParams": [], "name": mk, "numFields": 1, "numParams": 0, "type": mk_ty}]
+        rules = [{"ctor": mk, "nfields": 1, "rhs": rhs}]
+    else:
+        rec_ty = w.pi(mo, mot_ty, major(1), "implicit")
+        ctors = []; rules = []
+    w.lines.append(json.dumps({"inductive": {
+        "ctors": ctors,
+        "recs": [{"all": [S], "isUnsafe": False, "k": False, "levelParams": [u], "name": rec, "numIndices": 0, "numMinors": len(ctors), "numMotives": 1, "numParams": 0,
+                  "rules": rules, "type": rec_ty}],
+        "types": [{"all": [S], "ctors": [c["name"] for c in ctors], "isRec": False, "isReflexive": False, "isUnsafe": False, "levelParams": [], "name": S,
+                   "numIndices": 0, "numNested": 0, "numParams": 0, "type": ty}]}}))
+    v = w.app(w.const(rec, [0]), w.lam(t, cS, cF))
+    if with_ctor:
+        v = w.app(v, w.lam(h, cF, w.bvar(0)))
+    w.thm(w.name("bad"), cF, w.app(v, w.ex(strVal="x")))
+    return w
+string_only(False).save(f"{out}/bad_string_literal_empty_type.ndjson")
+string_only(True).save(f"{out}/bad_string_literal_no_expansion.ndjson")
+string_only(False, forged=True).save(f"{out}/bad_string_literal_forged_expansion.ndjson")
+
+# The expansion is well typed only over List's real constructors. Nat,
+# Char (mk : Nat → Char), List.{u} and String (mk : List Char → String),
+# each with its recursor; Char.ofNat := Char.mk, String.ofList := String.mk.
+# bad: List.nil : {α : Type u} → False → List α. List Char is then empty,
+# and so is String, and "" would be an element of it:
+#   theorem bad : False := String.rec (fun l => List.rec (fun h => h) (fun _ _ ih => ih) l) ""
+# good: the real List, and Q "a" → Q (String.ofList [Char.ofNat 97]) by
+# the expansion.
+def string_prelude(nil_needs_false):
+    w, cN = issue5_nat_base()
+    lu, u = 2, 10  # n.base: level 2 is the parameter u (name 10)
+    prop = w.sort(0); ty = w.sort(1)
+    f = w.name("False"); w.axiom(f, prop); cF = w.const(f)
+    # a recursor's motive universe is u, or u_1 where the type has a u
+    v = w.name("u_1"); lv = lvl_param(w, v); ty_u = w.sort(w.succ(lu))
+    mo = w.name("motive"); t = w.name("t"); h = w.name("h"); al = w.name("α"); n = w.name("n"); l = w.name("l")
+    hd = w.name("head"); tl = w.name("tail"); ih = w.name("tail_ih")
+    mkb = w.name("mk"); nilb = w.name("nil"); consb = w.name("cons")
+    def induct(T, T_ty, lps, nparams, ctors, rec, rec_ty, is_rec, mv):
+        # ctors: (name, type, fields, recursor rule)
+        w.lines.append(json.dumps({"inductive": {
+            "ctors": [{"cidx": i, "induct": T, "isUnsafe": False, "levelParams": lps, "name": c, "numFields": nf, "numParams": nparams, "type": c_ty}
+                      for i, (c, c_ty, nf, _) in enumerate(ctors)],
+            "recs": [{"all": [T], "isUnsafe": False, "k": False, "levelParams": [mv] + lps, "name": rec, "numIndices": 0, "numMinors": len(ctors), "numMotives": 1,
+                      "numParams": nparams, "rules": [{"ctor": c, "nfields": nf, "rhs": rhs} for c, _, nf, rhs in ctors], "type": rec_ty}],
+            "types": [{"all": [T], "ctors": [c for c, _, _, _ in ctors], "isRec": is_rec, "isReflexive": False, "isUnsafe": False, "levelParams": lps, "name": T,
+                       "numIndices": 0, "numNested": 0, "numParams": nparams, "type": T_ty}]}}))
+    def structure(T, field, field_ty):
+        # inductive T : Type with mk : field_ty → T
+        mk = w.name("mk", pre=T); rec = w.name("rec", pre=T); cT = w.const(T); cMk = w.const(mk)
+        mot = w.pi(t, cT, w.sort(lu))
+        minor = w.pi(field, field_ty, w.app(w.bvar(1), w.app(cMk, w.bvar(0))))
+        rec_ty = w.pi(mo, mot, w.pi(mkb, minor, w.pi(t, cT, w.app(w.bvar(2), w.bvar(0)))), "implicit")
+        rhs = w.lam(mo, mot, w.lam(mkb, minor, w.lam(field, field_ty, w.app(w.bvar(1), w.bvar(0)))))
+        induct(T, ty, [], 0, [(mk, w.pi(field, field_ty, cT), 1, rhs)], rec, rec_ty, False, u)
+        return cT, cMk, rec
+    C = w.name("Char"); cC, cCmk, _ = structure(C, n, cN)
+    ofNat = w.name("ofNat", pre=C); w.defn(ofNat, w.pi(n, cN, cC), cCmk, h={"regular": 1})
+    # List.{u} (α : Type u) : Type u
+    L = w.name("List"); nil = w.name("nil", pre=L); cons = w.name("cons", pre=L); rec = w.name("rec", pre=L)
+    cL = w.const(L, [lu]); cNil = w.const(nil, [lu]); cCons = w.const(cons, [lu]); cRec = w.const(rec, [lv, lu])
+    LA = lambda i: w.app(cL, w.bvar(i))
+    nil_ty = w.pi(al, ty_u, w.pi(h, cF, LA(1)) if nil_needs_false else LA(0), "implicit")
+    cons_ty = w.pi(al, ty_u, w.pi(hd, w.bvar(0), w.pi(tl, LA(1), LA(2))), "implicit")
+    mot = w.pi(t, LA(0), w.sort(lv))
+    if nil_needs_false:
+        nil_minor = w.pi(h, cF, w.app(w.bvar(1), w.app(w.app(cNil, w.bvar(2)), w.bvar(0))))
+    else:
+        nil_minor = w.app(w.bvar(0), w.app(cNil, w.bvar(1)))
+    cons_minor = w.pi(hd, w.bvar(2), w.pi(tl, LA(3), w.pi(ih, w.app(w.bvar(3), w.bvar(0)),
+                      w.app(w.bvar(4), w.app(w.app(w.app(cCons, w.bvar(5)), w.bvar(2)), w.bvar(1))))))
+    rec_ty = w.pi(al, ty_u, w.pi(mo, mot, w.pi(nilb, nil_minor, w.pi(consb, cons_minor, w.pi(t, LA(3), w.app(w.bvar(3), w.bvar(0))))), "implicit"), "implicit")
+    rule = lambda body: w.lam(al, ty_u, w.lam(mo, mot, w.lam(nilb, nil_minor, w.lam(consb, cons_minor, body))))
+    nil_rhs = rule(w.lam(h, cF, w.app(w.bvar(2), w.bvar(0)))) if nil_needs_false else rule(w.bvar(1))
+    again = w.app(w.app(w.app(w.app(w.app(cRec, w.bvar(5)), w.bvar(4)), w.bvar(3)), w.bvar(2)), w.bvar(0))
+    cons_rhs = rule(w.lam(hd, w.bvar(3), w.lam(tl, LA(4), w.app(w.app(w.app(w.bvar(2), w.bvar(1)), w.bvar(0)), again))))
+    induct(L, w.pi(al, ty_u, ty_u), [u], 1, [(nil, nil_ty, 1 if nil_needs_false else 0, nil_rhs), (cons, cons_ty, 2, cons_rhs)], rec, rec_ty, True, v)
+    LC = w.app(w.const(L, [0]), cC)
+    S = w.name("String"); cS, cSmk, Srec = structure(S, l, LC)
+    ofList = w.name("ofList", pre=S); w.defn(ofList, w.pi(l, LC, cS), cSmk, h={"regular": 1})
+    if nil_needs_false:
+        walk = w.const(rec, [0, 0])
+        for a in (cC, w.lam(t, LC, cF), w.lam(h, cF, w.bvar(0)), w.lam(hd, cC, w.lam(tl, LC, w.lam(ih, cF, w.bvar(0)))), w.bvar(0)):
+            walk = w.app(walk, a)
+        v_ = w.app(w.app(w.app(w.const(Srec, [0]), w.lam(t, cS, cF)), w.lam(l, LC, walk)), w.ex(strVal=""))
+        w.thm(w.name("bad"), cF, v_)
+    else:
+        Q = w.name("Q"); w.axiom(Q, w.pi(t, cS, prop)); cQ = w.const(Q)
+        chars = w.app(w.app(w.app(w.const(cons, [0]), cC), w.app(w.const(ofNat), w.ex(natVal="97"))), w.app(w.const(nil, [0]), cC))
+        lhs = w.app(cQ, w.ex(strVal="a"))
+        w.thm(w.name("t"), w.pi(h, lhs, w.app(cQ, w.app(w.const(ofList), chars))), w.lam(h, lhs, w.bvar(0)))
+    return w
+string_prelude(True).save(f"{out}/bad_string_literal_list_nil_needs_false.ndjson")
+string_prelude(False).save(f"{out}/good_string_literal_expansion.ndjson")
+print("string literal vectors written")
