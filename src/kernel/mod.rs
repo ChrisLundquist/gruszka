@@ -149,6 +149,23 @@ fn remap(_bytes: &[u8], _path: &str, _pinned: Option<&std::fs::File>) -> bool {
     false
 }
 
+/// The active count drops only after an unsuccessful take. Require
+/// unclaimed work as well, so a worker finishing its last batch can
+/// still steal a range while this worker keeps its batch.
+fn can_defer_spill(busy: u32, parts: &[(usize, usize)]) -> bool {
+    parts.len() > 1 && busy as usize == parts.len() && parts.iter().any(|&(lo, hi)| lo < hi)
+}
+
+#[test]
+fn defer_only_while_all_workers_are_busy_and_work_remains() {
+    let parts = [(0, 0), (5, 6)];
+    assert!(can_defer_spill(2, &parts));
+    assert!(!can_defer_spill(1, &parts));
+    // Both workers still count as busy, but the next take will fail.
+    assert!(!can_defer_spill(2, &[(0, 0), (6, 6)]));
+    assert!(!can_defer_spill(1, &[(0, 1)]));
+}
+
 /// Milestone 24: this thread's (instructions, cycles) retired so far
 /// (macOS `thread_selfcounts`), and its CPU time in ns; zeros elsewhere.
 #[cfg(target_os = "macos")]
@@ -1105,6 +1122,7 @@ pub fn run() {
         p[wi].0 = e;
         Some((lo, e))
     };
+    let auto_order = !TRACING && only_names.is_none() && std::env::var_os("SK_ORDER").is_none();
     // milestone 16: a declaration that runs longer than this hands the rest
     // of its chunk to the other workers (`spill`), so a few heavy
     // declarations next to each other (reachability's `decide` proofs) do
@@ -1202,6 +1220,7 @@ pub fn run() {
         shared.active.store(active as u32, Ordering::Relaxed);
         for wi in 0..active {
             let (status, msgs, running, order, spill, take) = (&status, &msgs, &running, &order, &spill, &take);
+            let parts = &parts;
             let (traces, trap_k, kin) = (&traces, &trap_k, &kin);
             let (began, done, cancelled) = (&began, &done, &cancelled);
             let h = std::thread::Builder::new()
@@ -1246,6 +1265,7 @@ pub fn run() {
                             shared.active.fetch_add(1, Ordering::Relaxed);
                         }
                         let mut bi = 0;
+                        let mut deferred = false;
                         while bi < batch.len() {
                             let d32 = batch[bi];
                             bi += 1;
@@ -1360,10 +1380,19 @@ pub fn run() {
                             }
                             status[d].store(st, Ordering::Relaxed);
                             done.fetch_add(1, Ordering::Relaxed);
-                            if t0.elapsed().as_millis() > SPILL_MS && bi < batch.len() {
-                                // hand the rest over before this worker says it is idle
-                                spill.lock().unwrap().extend(batch[bi..].iter().rev());
-                                bi = batch.len();
+                            if bi < batch.len() && (deferred || t0.elapsed().as_millis() > SPILL_MS) {
+                                // Neighbours can make similarly large literals. Keep
+                                // checking them here while others have work. Revisit
+                                // after every declaration, even a short one.
+                                deferred = auto_order
+                                    && (deferred || w.large_literal_session())
+                                    && first_fail.load(Ordering::Relaxed) == u32::MAX
+                                    && can_defer_spill(shared.active.load(Ordering::Relaxed), &parts.lock().unwrap());
+                                if !deferred {
+                                    // Hand the rest over before this worker says it is idle.
+                                    spill.lock().unwrap().extend(batch[bi..].iter().rev());
+                                    bi = batch.len();
+                                }
                             }
                             running[wi].store(u32::MAX, Ordering::Relaxed);
                         }
