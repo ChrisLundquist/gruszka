@@ -244,7 +244,8 @@ partial declaration rejects the file even when nothing uses it. The
 official replay (`leanchecker`) and Pestka skip such declarations instead
 and accept that file.
 
-**The whole file is untrusted, including the prelude, apart from Nat arithmetic (below).** A file can define
+**The whole file is untrusted, including the prelude, apart from part of
+Nat arithmetic (below).** A file can define
 its own `Quot`, `Nat` or `Eq`, or state its own recursor rules. Gruszka
 builds the quotient package and every recursor itself and compares
 them with the file, checks the shape of the declarations used by the
@@ -254,26 +255,58 @@ differential fuzzer against the reference kernel, which has not found it
 accepting anything the reference kernel rejects. A file with its own
 prelude can still make the two differ on Nat arithmetic (below).
 
-**Nat arithmetic is trusted.** The 14 Nat operations (`Nat.add`, `sub`,
-`mul`, `div`, `mod`, `gcd`, `beq`, `ble`, `land`, `lor`, `xor`,
-`shiftLeft`, `shiftRight`, `pow`) are computed natively on literals,
-recognized by name, when the constant is a safe definition with no
-universe parameters whose type is syntactically `Nat → Nat → Nat` (`Nat →
-Nat → Bool` for `beq` and `ble`), with `Nat` the built-in inductive and,
-for `beq` and `ble`, `Bool` the built-in one (`Bool : Type`, constructors
-`Bool.false` then `Bool.true`). Any other constant of one of these names is
-an ordinary constant. The body of such a definition, and everything it
-uses, is type-checked like any other, but that it computes what the native
-arithmetic computes is trusted, not checked: a file whose own definitions
-disagree with it can prove `False` without any axiom. Lean's kernel
-recognizes the operations by name (with no universe levels) alone, so on a
-file with its own prelude the two can differ: Gruszka unfolds an operation
-whose type is not syntactically the one above (written with a beta-redex,
-say, or with another codomain), or `Nat.beq` and `Nat.ble` over another
-`Bool`, where Lean computes; an axiom or opaque of one of these names stays
-stuck in Gruszka and is computed by Lean; and Gruszka computes a closed
-operation natively even when the other side of a comparison has a free
-variable, where Lean may unfold first.
+**Nat arithmetic: seven operations checked, seven trusted.** The 14 Nat
+operations (`Nat.add`, `sub`, `mul`, `div`, `mod`, `gcd`, `beq`, `ble`,
+`land`, `lor`, `xor`, `shiftLeft`, `shiftRight`, `pow`) are computed
+natively on literals, recognized by name, when the constant is a safe
+definition with no universe parameters whose type is syntactically `Nat →
+Nat → Nat` (`Nat → Nat → Bool` for `beq` and `ble`), with `Nat` the
+built-in inductive and, for `beq` and `ble`, `Bool` the built-in one
+(`Bool : Type`, constructors `Bool.false` then `Bool.true`). Any other
+constant of one of these names is an ordinary constant. The body of such a
+definition, and everything it uses, is type-checked like any other.
+
+- **Checked against the definition:** `add`, `sub`, `mul`, `pow`, `beq`,
+  `ble` and `shiftLeft`. When the declaration of one of them is checked,
+  its body must also satisfy the operation's defining equations over free
+  variables, by Gruszka's own definitional equality and without the native
+  arithmetic for that operation (Lean4Lean checks the same equations):
+  `add x 0 = x` and `add x (succ y) = succ (add x y)`; `sub` through
+  `Nat.pred`, whose two equations are checked with it; `mul` through `add`;
+  `pow` and `shiftLeft` through `mul`; `beq` and `ble` on the four
+  constructor cases. An operation an equation names must be declared
+  before as the built-in one (`Nat.pred`: as a safe definition of type
+  `Nat → Nat`). A definition that fails is rejected at its own
+  declaration: `rejected: Nat.mul: the kernel computes Nat.mul natively
+  and its definition does not agree: ...`. So for these seven a file
+  whose own definitions disagree with the native arithmetic no longer
+  checks. This is stricter than Lean's kernel, which checks no definition
+  against its arithmetic: a prelude that defines one of them correctly
+  but in another way (recursion on the first argument, say, or `mul`
+  before `add`) is rejected here and accepted there.
+- **Still trusted:** `div`, `mod`, `gcd`, `land`, `lor`, `xor` and
+  `shiftRight`. Their definitions recurse on fuel or by well-founded
+  recursion and through decidable conditions, and satisfy no such equation
+  by reduction alone; checking them means recognizing the shape of Lean's
+  own definitions, which is not done yet. That each computes what the
+  native arithmetic computes is trusted, not checked: a file whose own
+  definition of one of these seven disagrees with it can prove `False`
+  without any axiom.
+
+A subset check (`--only`) admits an operation declared before the last
+target as the file states it, like every other definition there: its
+equations are checked only when it is a target. With Kompot the
+declaration of a checked operation is never carried: it is checked again
+in every run.
+
+Lean's kernel recognizes the operations by name (with no universe levels)
+alone, so on a file with its own prelude the two can differ in other ways
+too: Gruszka unfolds an operation whose type is not syntactically the one
+above (written with a beta-redex, say, or with another codomain), or
+`Nat.beq` and `Nat.ble` over another `Bool`, where Lean computes; an axiom
+or opaque of one of these names stays stuck in Gruszka and is computed by
+Lean; and Gruszka computes a closed operation natively even when the other
+side of a comparison has a free variable, where Lean may unfold first.
 
 ## A few things inside
 
