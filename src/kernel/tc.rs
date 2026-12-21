@@ -4573,6 +4573,12 @@ impl Worker {
         // were small and the slots fell so). Once a declaration has lost as
         // many results as there are slots, every result is kept beside it.
         if self.canon_lost > self.dmm.cdm as u32 && let Some(v) = self.canon_kept(t, env, ls) {
+            // A repeat can now hit the direct table. This key already
+            // occupied the same slot when it entered the fallback.
+            // Keep both exact entries and leave tracing's probes alone.
+            if !KOMPOT {
+                self.cdm[slot] = [t, env, ls, self.cgen, v];
+            }
             return Ok(Some(v));
         }
         let Some(v) = self.neutral_app::<true>(t, env, ls)? else {

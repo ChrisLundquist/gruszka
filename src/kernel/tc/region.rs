@@ -1997,7 +1997,7 @@ fn early_regions_wait_for_fresh_values_and_many_environments() {
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 13 workers), even when
+    // worker its own pair of block arenas (room for 14 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
@@ -2006,7 +2006,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 13).unwrap();
+        region().layout(env.main.len(), 14).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
@@ -2093,6 +2093,62 @@ fn shared_applications_in_one_slot_are_made_once() {
     assert!(matches!(w.val(v), Val::Neu { .. }));
     assert!(w.canon_own.len() <= 6 * 64);
     assert_eq!(w.thunk(t, env, 0).unwrap(), v);
+}
+
+#[test]
+fn promoted_applications_keep_both_keys_until_a_cut() {
+    let mut w = rollback_worker();
+    let ty = w.intern(Val::Sort(ZERO)).unwrap();
+    let (x, y) = (w.fresh(ty).unwrap(), w.fresh(ty).unwrap());
+    let root = w.push_env(x, EMPTY);
+    let env = w.push_env(y, root);
+    let var = |i| (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == i).unwrap();
+    let (z, o) = (var(0), var(1));
+    let a = w.blk.base + w.blk.len() as u32;
+    let b = a + 1;
+    w.blk.push(APP, z, o, 0, 2, 3);
+    w.blk.push(APP, o, z, 0, 2, 3);
+    w.p1_active = true;
+    w.dmm.cdm = 0;
+    let mark = w.reg_open_marks();
+    let va = w.thunk(a, env, 0).unwrap();
+    assert_eq!(w.canon_lost, 0);
+    let vb = w.thunk(b, env, 0).unwrap();
+    assert_ne!(va, vb);
+    assert_eq!(w.canon_lost, 1);
+    // The first eviction enables the fallback. Fill both exact entries.
+    assert_eq!(w.thunk(a, env, 0), Ok(va));
+    assert_eq!(w.thunk(b, env, 0), Ok(vb));
+    assert_eq!(w.canon_own.len(), 2);
+    let resident = [b, env, 0, w.cgen, vb];
+    assert_eq!(w.cdm[0], resident);
+
+    // An open recursive miss must still respect the stack limit before
+    // consulting the fallback, even when that lookup would succeed.
+    let base = w.stack_base;
+    w.stack_base = usize::MAX;
+    assert_eq!(w.thunk(a, env, 0), Err(Stop::Decline));
+    w.stack_base = base;
+    assert_eq!(w.cdm[0], resident);
+    for (t, v) in [(a, va), (b, vb), (a, va)] {
+        assert_eq!(w.thunk(t, env, 0), Ok(v));
+        let expected = if KOMPOT { resident } else { [t, env, 0, w.cgen, v] };
+        assert_eq!(w.cdm[0], expected);
+        assert_eq!(w.canon_kept(a, env, 0), Some(va));
+        assert_eq!(w.canon_kept(b, env, 0), Some(vb));
+    }
+
+    // Recycle the promoted value id for a sort. Neither table may
+    // return it as the application in the next generation.
+    let old = w.cgen;
+    w.reg_cut(&mark, vec![], x).unwrap();
+    assert_ne!(w.cgen, old);
+    assert_eq!(w.mk(Val::Sort(ZERO)).unwrap(), va);
+    let fresh = w.thunk(a, env, 0).unwrap();
+    assert_ne!(fresh, va);
+    assert!(matches!(w.val(fresh), Val::Neu { .. }));
+    assert_eq!(w.cdm[0], [a, env, 0, w.cgen, fresh]);
+    assert_eq!(w.canon_kept(b, env, 0), None);
 }
 
 #[test]
