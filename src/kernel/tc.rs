@@ -1486,6 +1486,17 @@ pub struct Worker {
     sess_cap: usize,
     /// the declaration checked last in this session (u32::MAX: none)
     sess_last: u32,
+    /// the latest declaration checked in this session (u32::MAX: none).
+    /// An earlier one joins the session only if `back_ok` allows it.
+    sess_hi: u32,
+    /// the current declaration is earlier than `sess_hi`
+    back_mode: bool,
+    /// SK_BACK=0: every step backward ends the session, as before
+    back_on: bool,
+    /// per block decoded in this session: one past the latest declaration
+    /// its terms name (u32::MAX: a name without a row), and one past the
+    /// largest MAIN id they use
+    blk_scope: FxHashMap<u32, (u32, u32)>,
     /// the session must end before the next declaration
     sess_end: bool,
     /// the current declaration runs in the scratch arena
@@ -1962,6 +1973,10 @@ impl Worker {
             sess_len: 0,
             sess_cap: session_bytes(),
             sess_last: u32::MAX,
+            sess_hi: u32::MAX,
+            back_mode: false,
+            back_on: std::env::var("SK_BACK").map_or(true, |s| s != "0"),
+            blk_scope: Default::default(),
             sess_end: true,
             arena_full: false,
             lam_head: NONE,
@@ -2385,6 +2400,8 @@ impl Worker {
 
     /// Ends the session: every table keyed by arena ids is emptied.
     fn new_session(&mut self, d: u32) {
+        self.sess_hi = u32::MAX;
+        self.blk_scope.clear();
         self.gm = None;
         self.fused = FxHashSet::default();
         self.fuse_off = false;
@@ -2466,9 +2483,14 @@ impl Worker {
         clear_vec(&mut self.undo);
         // milestone 10: the arena and its tables live for a session
         let lvl_big = self.ll.len() + self.lss.len() + self.lv.len() > self.lvl_flush;
+        // A declaration this session has checked gets a new session, as
+        // does an earlier one the load-time scan does not vouch for.
+        let back = self.sess_hi != u32::MAX && d <= self.sess_hi;
+        let again = back && (d == self.sess_hi || d == self.sess_last);
         let end = d == u32::MAX
             || self.sess_end
-            || (self.sess_last != u32::MAX && d <= self.sess_last)
+            || again
+            || (back && !self.back_ok(d))
             || (self.sess_decls != 0 && self.sess_len >= self.sess_decls)
             || lvl_big
             || self.sess_bytes() > self.sess_cap;
@@ -2477,7 +2499,7 @@ impl Worker {
                 0
             } else if self.sess_end {
                 1
-            } else if self.sess_last != u32::MAX && d <= self.sess_last {
+            } else if back {
                 2
             } else if self.sess_decls != 0 && self.sess_len >= self.sess_decls {
                 3
@@ -2491,6 +2513,13 @@ impl Worker {
             SESS_BYTES[why].fetch_add(self.sess_bytes() as u64, Ordering::Relaxed);
             self.new_session(d);
             self.sess_end = false;
+        }
+        self.back_mode = !end && back;
+        if self.back_mode {
+            SESS_BACK.fetch_add(1, Ordering::Relaxed);
+        }
+        if d != u32::MAX && (self.sess_hi == u32::MAX || d > self.sess_hi) {
+            self.sess_hi = d;
         }
         self.sess_last = d;
         self.sess_len += 1;
@@ -6432,11 +6461,43 @@ impl Worker {
         // terms naming them (a later unfolding read a dead or reused slot)
         let lit_base = BLIT_BASE;
         let (blk, side, lits) = (&mut self.blk, &mut self.blk_side, &mut self.blits);
+        // what `back_block_ok` asks of the block
+        let (mut names_top, mut main_top) = (0u32, 0u32);
         let r: Result<(), susz::read::Stop<()>> = susz::read::decode_block(env.bytes, &env.st, b, |_k, e| {
             // milestone 19: past a dropped push the children's ids are not
             // nodes: stop (the arena-full decline below)
             if blk.full {
                 return Err(());
+            }
+            {
+                use susz::read::{Expr, Ref};
+                let mut named = |n: u32| {
+                    let r = env.row(n);
+                    let top = if r == NONE { u32::MAX } else { env.consts.decl(r).saturating_add(1) };
+                    names_top = names_top.max(top);
+                };
+                let mut used = |x: Ref| {
+                    if let Ref::Main(i) = x {
+                        main_top = main_top.max(i.saturating_add(1));
+                    }
+                };
+                match *e {
+                    Expr::Const(n, _) => named(n),
+                    Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
+                        used(a);
+                        used(b);
+                    }
+                    Expr::Let(_, a, b, c) => {
+                        used(a);
+                        used(b);
+                        used(c);
+                    }
+                    Expr::Proj(n, _, x) => {
+                        named(n);
+                        used(x);
+                    }
+                    Expr::BVar(_) | Expr::Sort(_) | Expr::Nat(_) | Expr::Str(_) => {}
+                }
             }
             push_expr(blk, side, lits, lit_base, cols_base, base, &env.lvl_map, Some((&env.main, &env.side)), e);
             Ok(())
@@ -6451,7 +6512,10 @@ impl Worker {
             return decline("the worker's block arena is full");
         }
         match r {
-            Ok(()) => Ok(self.m + self.blk.len() as u32 - 1),
+            Ok(()) => {
+                self.blk_scope.insert(bi, (names_top, main_top));
+                Ok(self.m + self.blk.len() as u32 - 1)
+            }
             Err(susz::read::Stop::File(f)) => {
                 if f.class.declines() {
                     decline(f.to_string())
@@ -11821,6 +11885,43 @@ impl Worker {
         Ok(())
     }
 
+    /// May this session, which has checked a later declaration, check
+    /// `d`? The load-time scan answers for MAIN (`env::back_scope`); a
+    /// theorem's proof block is held to the same rule in `back_block_ok`.
+    /// Tracing gives every declaration its own session.
+    fn back_ok(&self, d: u32) -> bool {
+        self.back_on && !self.tr.on() && self.env.decl_back[d as usize]
+    }
+
+    /// The rule of `env::back_scope` for a theorem's proof block: every
+    /// constant its terms name is declared before `d`, and every MAIN
+    /// expression they use was defined before `d`'s record. The block is
+    /// decoded here if the session does not hold it. A block that fails
+    /// to decode, like one that breaks the rule, sends the declaration to
+    /// a session of its own, where it is decoded and checked as before.
+    fn back_block_ok(&mut self, d: u32) -> bool {
+        let (first, _) = self.env.decl_rows[d as usize];
+        let CKind::Thm { value } = &self.env.consts.untraced(first).kind else {
+            return true;
+        };
+        let ThmVal::Block(bi) = value.peek() else {
+            return true;
+        };
+        if !self.block_roots.contains_key(&bi) {
+            match self.decode_block(bi) {
+                Ok(r) => {
+                    let root = if self.trng(r) == 0 { Some(r) } else { None };
+                    self.block_roots.insert(bi, root);
+                }
+                Err(_) => return false,
+            }
+        }
+        match self.blk_scope.get(&bi) {
+            Some(&(names, main)) => names <= d && main <= self.env.decl_exprs[d as usize],
+            None => false,
+        }
+    }
+
     pub fn check_decl(&mut self, d: u32) -> R<()> {
         self.debt_off = false;
         #[allow(unused_mut)]
@@ -11847,6 +11948,11 @@ impl Worker {
 
     fn check_decl_once(&mut self, d: u32) -> R<()> {
         self.reset(d);
+        if self.back_mode && !self.back_block_ok(d) {
+            SESS_BACK_BLOCK.fetch_add(1, Ordering::Relaxed);
+            self.sess_end = true;
+            self.reset(d);
+        }
         self.deep_races.clear();
         self.rr_memo.clear();
         self.rr_rows.clear();
@@ -12548,10 +12654,19 @@ mod nat_tests {
 static SESS_ENDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static SESS_DECLS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static SESS_BYTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// declarations checked in a session that had checked a later one, and
+/// those sent to a new session by their proof block
+static SESS_BACK: AtomicU64 = AtomicU64::new(0);
+static SESS_BACK_BLOCK: AtomicU64 = AtomicU64::new(0);
 
 pub fn sess_stats(decl_back: &[bool]) {
     let back = decl_back.iter().filter(|&&b| b).count();
     eprintln!("SESS declarations a session may step back to: {back} of {}", decl_back.len());
+    eprintln!(
+        "SESS checked after a later declaration: {} (sent to a new session by their block: {})",
+        SESS_BACK.load(Ordering::Relaxed),
+        SESS_BACK_BLOCK.load(Ordering::Relaxed)
+    );
     let names = ["worker reset", "flagged", "step backward", "SK_SESSION_DECLS", "level tables", "session full"];
     for (i, n) in names.iter().enumerate() {
         let c = SESS_ENDS[i].load(Ordering::Relaxed);
