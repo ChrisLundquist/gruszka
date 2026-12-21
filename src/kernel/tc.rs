@@ -1559,6 +1559,8 @@ pub struct Worker {
     /// node budget of one structural comparison (SK_SAME_FUEL)
     same_fuel: u32,
     shash_memo: CMap<V, u64, 17>,
+    /// Last wide literal split by a rule (predecessor, original, generation).
+    nat_split: [u32; 3],
     /// SK_PROBE=1: milestone 5 counters (no behaviour change)
     /// SK_P1 (proposal 1, canonical first-order thunks): 0 off, 1 constant
     /// applications whose arguments are all atomic, 2 any arguments within
@@ -1571,8 +1573,6 @@ pub struct Worker {
     canon_lost: u32,
     canon_gen: u32,
     canon_own: FxHashMap<(u32, u32, u32), V>,
-    /// Last wide literal split by a rule (predecessor, original, generation).
-    nat_split: [u32; 3],
     /// slot masks of the direct-mapped tables, sized per session (`dm_shift`)
     dmm: DmMasks,
     /// Inference front: (term, environment, levels, generation, type,
