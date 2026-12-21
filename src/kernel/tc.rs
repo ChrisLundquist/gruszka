@@ -1313,6 +1313,10 @@ pub struct Worker {
     /// may race the arguments of a common regular head against unfolding
     /// in a round of R)
     r_loop: bool,
+    /// the pair whose arguments lazy delta's own loop was comparing when a
+    /// stop ended it (`delta_step0`): there the round of R that resumes is
+    /// that comparison again (`race`)
+    r_args_at: (V, V),
     /// races of arguments against unfolding open (`args_race`): none starts
     /// inside another
     rr_open: u32,
@@ -1878,6 +1882,7 @@ impl Worker {
             att_deep: false,
             att_deep_ended: false,
             r_loop: false,
+            r_args_at: (NONE, NONE),
             rr_open: 0,
             dead_need: 0,
             dead_depth: 0,
@@ -6482,7 +6487,15 @@ impl Worker {
         self.unfold_raw(v)
     }
 
+    #[inline(always)]
     fn unfold_raw(&mut self, v: V) -> R<Option<V>> {
+        self.unfold_raw_c(v, false)
+    }
+
+    /// `by_def`: the definition also where a Nat operation without free
+    /// variables would be computed (M's steps by an operation's own
+    /// recursion, `m_step`).
+    fn unfold_raw_c(&mut self, v: V, by_def: bool) -> R<Option<V>> {
         let Some((row, _)) = self.delta_info(v) else { return Ok(None) };
         let (_, llr, spine) = self.const_head(v).unwrap();
         // milestone 48: a Nat operation without free variables is computed,
@@ -6492,7 +6505,7 @@ impl Worker {
         // not fold with a free variable on the other side (Lean's guard),
         // so the shift was unfolded and each `2 * m` came to Nat.mul's
         // recursion on m, peeling the literal one by one
-        if self.env.nat_op(&self.tr, row) != 0 && !self.has_fvar(v) {
+        if !by_def && self.env.nat_op(&self.tr, row) != 0 && !self.has_fvar(v) {
             if let Some(n) = self.reduce_nat(v)? {
                 return Ok(Some(n));
             }
@@ -9712,7 +9725,9 @@ impl Worker {
     ///   origin and current form, then a common head by its arguments
     ///   under a small allowance, doubled each time it runs out; a closed
     ///   Nat operation over operands not yet literals waits while the
-    ///   other side steps; `equal` or out (a side stuck, or both waiting);
+    ///   other side steps. If both wait, M can compare the one
+    ///   undecided pair of arguments or step by the definition of the
+    ///   operation. Only a meeting establishes equality.
     /// - N (computation): R's pair, when one side is data and the other a
     ///   closed computation, by the ground machine (once the declaration
     ///   is heavy, or in the gate mode), its fuel the round's budget (in a
@@ -9739,7 +9754,8 @@ impl Worker {
     /// permutations compared element by element in every round). A
     /// strategy applies only where it is not R's own order: K under a
     /// common head, M while both sides can step (with one side stuck, M's
-    /// steps are R's).
+    /// steps are R's); at the top of a comparison, K left alone on the
+    /// arguments R itself stopped in ends the race (`r_args_at`).
     ///
     /// A comparison inside a round races too, under the round's stop
     /// (RACE_NEST), when that stop leaves its round 0 the whole of B0. On
@@ -9777,6 +9793,7 @@ impl Worker {
             return self.lazy_delta_r(a, b, &mut st);
         }
         self.att_deep_ended = false;
+        self.r_args_at = (NONE, NONE);
         if let Some(r) = self.attempt(Att::Round0, self.race_b0, |s| s.lazy_delta_r(a, b, &mut st))? {
             self.att_won(Att::Round0);
             return Ok(r);
@@ -9822,6 +9839,17 @@ impl Worker {
             }
         }
         while k_on || m_on || self.n_live() {
+            // K alone is left on the comparison R itself stopped in: the
+            // arguments of the race's own pair, at most one of them
+            // differing (K's round is then that one comparison, started
+            // over in every round). Nothing races R (Arena's
+            // short-circuit-and-bad, `true && eqA .. = true && Nat.beq p
+            // q`: 4.05 M ticks, 2.27 M of them repeated, where R alone
+            // takes 2.19 M). Only at the top of a comparison: inside
+            // another attempt K has one round
+            if k_on && !m_on && !nested && !self.n_live() && (st.0, st.1) == (a, b) && self.r_args_at == (a, b) && !matches!(self.arg_diff(a, b), Diff::Many) {
+                break;
+            }
             budget = budget.saturating_mul(2).min(RACE_MAX);
             let km_due = heads.is_none_or(|h| self.race_wait(h) == 0);
             if !km_due {
@@ -10045,14 +10073,7 @@ impl Worker {
     /// Does K apply: a common head with as many arguments on both sides,
     /// no projection among them, not already found to differ.
     fn k_applies(&mut self, a: V, b: V) -> bool {
-        let (Some((ra, _, sa)), Some((rb, _, sb))) = (self.const_head(a), self.const_head(b)) else { return false };
-        sa != EMPTY
-            && sb != EMPTY
-            && self.canon_of_row(ra) == self.canon_of_row(rb)
-            && self.sp.len(sa) == self.sp.len(sb)
-            && !self.spine_has_proj(sa)
-            && !self.spine_has_proj(sb)
-            && !self.args_no(a, b)
+        self.same_shape(a, b) && self.const_head(a).unwrap().2 != EMPTY && !self.args_no(a, b)
     }
 
     /// Strategy K: every differing argument pair from the last first under
@@ -10106,13 +10127,19 @@ impl Worker {
     /// =?= x + (y + 0)` with `x` a closed count over a whole enumeration,
     /// unfolding `List.sum` reaches the same `x` where computing it costs
     /// the enumeration; R computes it, as Lean does).
-    fn m_step(&mut self, v: V) -> R<Option<V>> {
+    fn m_step(&mut self, v: V, by_def: bool) -> R<Option<V>> {
         if let Some(w) = self.proj_app_step(v)? {
             return Ok(Some(w));
         }
         if self.nat_fold_head(v) && !self.has_fvar(v) {
             if !self.nat_args_lit(v) {
-                return Ok(Some(MWAIT));
+                if !by_def {
+                    return Ok(Some(MWAIT));
+                }
+                // the operation's own definition, one step of its recursion
+                // (computed, it would compute its operands first)
+                let Some(u) = self.unfold_raw_c(v, true)? else { return Ok(None) };
+                return Ok(Some(self.whnf_core_c(u, true)?));
             }
             if let Some(n) = self.reduce_nat(v)? {
                 return Ok(Some(n));
@@ -10125,15 +10152,56 @@ impl Worker {
         Ok(Some(self.whnf_core_c(u, true)?))
     }
 
+    /// One head applied to as many arguments on both sides, no projection
+    /// among them (the shape of congruence, K's and M's).
+    fn same_shape(&self, a: V, b: V) -> bool {
+        let (Some((ra, _, sa)), Some((rb, _, sb))) = (self.const_head(a), self.const_head(b)) else { return false };
+        self.canon_of_row(ra) == self.canon_of_row(rb) && self.sp.len(sa) == self.sp.len(sb) && !self.spine_has_proj(sa) && !self.spine_has_proj(sb)
+    }
+
+    /// The argument positions where two applications of one shape differ
+    /// as values (`same_shape`; any other pair: Many).
+    fn arg_diff(&self, a: V, b: V) -> Diff {
+        if !self.same_shape(a, b) {
+            return Diff::Many;
+        }
+        let (sa, sb) = (self.const_head(a).unwrap().2, self.const_head(b).unwrap().2);
+        if sa == EMPTY {
+            return Diff::Zero;
+        }
+        let mut one = None;
+        for (i, (x, y)) in self.sp.args(sa).iter().zip(self.sp.args(sb)).enumerate() {
+            if x != y {
+                if one.is_some() {
+                    return Diff::Many;
+                }
+                one = Some(i);
+            }
+        }
+        one.map_or(Diff::Zero, Diff::One)
+    }
+
+    /// Congruence the sufficient way: two applications of one shape at
+    /// equivalent levels whose arguments are the same values but for one
+    /// position are equal when that pair is. The pair, forced.
+    fn m_descend(&mut self, w: V, y: V) -> R<Option<(V, V)>> {
+        let Diff::One(i) = self.arg_diff(w, y) else { return Ok(None) };
+        let ((_, lw, sw), (_, ly, sy)) = (self.const_head(w).unwrap(), self.const_head(y).unwrap());
+        if !self.levels_equiv(lw, ly)? {
+            return Ok(None);
+        }
+        let (x, z) = (self.sp.args(sw)[i], self.sp.args(sy)[i]);
+        Ok(Some((self.force(x)?, self.force(z)?)))
+    }
+
     /// A meeting of two forms under a common head by their arguments, under
     /// M's allowance (doubled when it runs out: None). Some(false): not
     /// the same head, or arguments found different.
     fn m_meet(&mut self, w: V, y: V, allow: &mut u32) -> R<Option<bool>> {
-        let (Some((rw, lw, sw)), Some((ry, _, sy))) = (self.const_head(w), self.const_head(y)) else { return Ok(Some(false)) };
-        if self.canon_of_row(rw) != self.canon_of_row(ry) || self.sp.len(sw) != self.sp.len(sy) || self.spine_has_proj(sw) || self.spine_has_proj(sy) || self.args_no(w, y) {
+        if !self.same_shape(w, y) || self.args_no(w, y) {
             return Ok(Some(false));
         }
-        let ly = self.const_head(y).unwrap().1;
+        let ((rw, lw, sw), (_, ly, sy)) = (self.const_head(w).unwrap(), self.const_head(y).unwrap());
         match self.attempt(Att::Meet, *allow, |s| Ok(s.levels_equiv(lw, ly)? && s.spines_defeq_skip(sw, sy, rw, lw, true)?))? {
             Some(true) => Ok(Some(true)),
             Some(false) => {
@@ -10153,17 +10221,42 @@ impl Worker {
     /// time one runs out.
     fn race_m(&mut self, a: V, b: V, allow: &mut u32) -> R<bool> {
         const RECENT: usize = 8;
-        let origin = [a, b];
+        let mut origin = [a, b];
         let mut cur = [a, b];
         let mut seen: [FxHashSet<V>; 2] = Default::default();
         let mut recent: [smallvec::SmallVec<[V; RECENT]>; 2] = Default::default();
         let mut side = 0;
         let mut waits = [false; 2];
+        // both sides waited on the same operation and its operands did not
+        // meet: a waiting side steps by the operation's definition once the
+        // other side cannot step (it waits too, or is stuck)
+        let mut by_def = false;
+        let mut stuck = [false; 2];
         let mut step_allow = [*allow; 2];
+        // congruence the sufficient way (`m_descend`): equal there, the
+        // sides are equal; M goes on at that pair, in place (a comparison
+        // started there would be raced again: Arena's
+        // unfold-before-literal-fallback)
+        macro_rules! descend {
+            ($x:expr, $y:expr) => {{
+                let (x, y) = ($x, $y);
+                if x == y {
+                    return Ok(true);
+                }
+                cur = [x, y];
+                origin = cur;
+                seen = Default::default();
+                recent = Default::default();
+                waits = [false; 2];
+                stuck = [false; 2];
+                by_def = false;
+                continue;
+            }};
+        }
         loop {
             self.tick()?;
             let o = side ^ 1;
-            if waits[side] {
+            if stuck[side] || (waits[side] && !(by_def && (waits[o] || stuck[o]))) {
                 side = o;
                 continue;
             }
@@ -10178,33 +10271,82 @@ impl Worker {
             // steps cost at most twice what they would alone, and a cheap
             // meeting is never behind an expensive step.
             let c = cur[side];
-            let w = match self.attempt(Att::MStep, step_allow[side], |s| s.m_step(c))? {
+            let d = waits[side];
+            let w = match self.attempt(Att::MStep, step_allow[side], |s| s.m_step(c, d))? {
                 Some(w) => w,
                 None => {
                     step_allow[side] = step_allow[side].saturating_mul(2);
+                    if d && stuck[o] {
+                        // nothing else can step: the round's stop ends it
+                        continue;
+                    }
                     side = o;
                     continue;
                 }
             };
-            let Some(w) = w else { return Ok(false) };
+            let Some(w) = w else {
+                // stuck: a waiting other side still has its definition
+                if by_def && waits[o] {
+                    stuck[side] = true;
+                    waits[side] = false;
+                    side = o;
+                    continue;
+                }
+                // neither side steps. Under a common head with one
+                // argument that differs, the sides are that argument's
+                // (congruence): M goes on there, in place
+                if !self.args_no(cur[0], cur[1])
+                    && let Some((x, y)) = self.m_descend(cur[0], cur[1])?
+                {
+                    descend!(x, y);
+                }
+                return Ok(false);
+            };
             if w == MWAIT {
                 waits[side] = true;
                 if waits[o] {
                     // both waiting: the same operation meets by its
                     // operands, under the allowance, doubled each time it
-                    // runs out, until the round's stop (CFSG's totalC: the
-                    // sides come to `x * c + List.sum ..` and `x * c + (..
-                    // + 0)`, the second operands a comparison of the same
-                    // shape one element shorter); another operation, or
-                    // operands found different: M's steps are R's
+                    // runs out (CFSG's totalC: the sides come to `x * c +
+                    // List.sum ..` and `x * c + (.. + 0)`, the second
+                    // operands a comparison of the same shape one element
+                    // shorter). Operands that did not meet:
+                    // - one pair differs and was found different: M's
+                    //   steps are R's (out), as for another operation;
+                    // - one pair differs, undecided: the sides are that
+                    //   pair (congruence), M goes on there in place;
+                    // - several differ: the operands may still agree after
+                    //   a step of the operation's own recursion (`(x + 1) +
+                    //   1` against `x + 2`: Arena's
+                    //   unfold-before-literal-fallback), so the sides go on
+                    //   by its definition; so does an operation facing a
+                    //   side that has no definition to step by (`Nat.succ`)
                     match self.m_meet(cur[0], cur[1], allow)? {
-                        Some(r) => return Ok(r),
-                        None => continue,
+                        Some(true) => return Ok(true),
+                        r => {
+                            let differ = self.arg_diff(cur[0], cur[1]);
+                            if matches!(differ, Diff::One(_)) {
+                                if r.is_some() {
+                                    return Ok(false);
+                                }
+                                if let Some((x, y)) = self.m_descend(cur[0], cur[1])? {
+                                    descend!(x, y);
+                                }
+                            }
+                            by_def = by_def || (matches!(differ, Diff::Many) && self.same_shape(cur[0], cur[1])) || self.delta_info(cur[0]).is_none() || self.delta_info(cur[1]).is_none();
+                            if !by_def {
+                                match r {
+                                    Some(_) => return Ok(false),
+                                    None => continue,
+                                }
+                            }
+                        }
                     }
                 }
                 side = o;
                 continue;
             }
+            waits[side] = false;
             cur[side] = w;
             // identity against every earlier form of the other side
             if w == origin[o] || seen[o].contains(&w) {
@@ -10458,7 +10600,15 @@ impl Worker {
                             if r_loop && self.race_pair != (a, b) && self.race_pair != (b, a) && self.rr_here() {
                                 return self.args_race(a, b, &args);
                             }
-                            let same = self.args_run(&args)?;
+                            let same = match self.args_run(&args) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    if r_loop {
+                                        self.r_args_at = (a, b);
+                                    }
+                                    return Err(e);
+                                }
+                            };
                             #[cfg(feature = "cnt")]
                             {
                                 let d = self.ticks.wrapping_sub(tk0) as u64;
@@ -12235,6 +12385,13 @@ struct RrMemo {
 }
 /// milestone 62: the arguments of a common regular head (rows, levels,
 /// spines)
+/// Where two applications of one shape differ (`arg_diff`).
+enum Diff {
+    Zero,
+    One(usize),
+    Many,
+}
+
 struct Args {
     ra: u32,
     la: u32,
