@@ -2105,7 +2105,9 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
     // built-in's type (`Nat → Nat → Nat`; `Nat → Nat → Bool` for beq and
     // ble, Bool the built-in's); otherwise it is an ordinary constant. Its
     // body is checked as any definition's, but computed natively: that its
-    // arithmetic agrees with the body is trusted (README, Trust surface).
+    // arithmetic agrees with the body is checked at its own declaration
+    // for ten of the operations (tc/natdef.rs) and trusted for gcd, land,
+    // lor and xor (README, Trust surface).
     // (the operation's own sig: whether the blocks matter at all)
     let dec = |j: usize| NAT_OPS[j] == "beq" || NAT_OPS[j] == "ble";
     let op_own = |c: &ConstInfo, j: usize| -> bool {
