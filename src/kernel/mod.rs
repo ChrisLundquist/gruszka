@@ -253,14 +253,26 @@ fn ns_order_fast(env: &env::Env) -> Vec<u32> {
     let kinds = spec.get(1).copied().unwrap_or(0);
     let walk = spec.get(2).copied().unwrap_or(16);
     let fallback = spec.get(3).copied().unwrap_or(0);
-    let mut paths: Vec<Vec<u64>> = Vec::new();
+    // The paths form a tree: a node per distinct prefix, numbered as it
+    // is made, the root first. A declaration keeps only the node its path
+    // ends at.
+    const END: u8 = 0;
+    const SPACE: u8 = 1;
+    const DOMAIN: u8 = 2;
+    let depth = levels + 1;
+    let mut tree: rustc_hash::FxHashMap<(u32, u32, u8), u32> = Default::default();
+    let mut parent: Vec<u32> = vec![0];
+    let mut ends: Vec<u32> = Vec::with_capacity(if levels != 0 { nd } else { 0 });
+    let mut ks: Vec<u32> = Vec::with_capacity(levels);
     for d in 0..nd {
         let (first, _) = env.decl_rows[d];
+        // the namespace group closes a path with no domain
+        let mut spaced = true;
         if !TRACING {
             let ty = env.consts.untraced(first).ty;
             if levels != 0 {
                 let nodes = env.main.n();
-                let mut ks: Vec<u64> = Vec::with_capacity(levels + 1);
+                ks.clear();
                 let mut t = ty;
                 for _ in 0..walk {
                     let Some(pi) = nodes.get(t as usize) else { break };
@@ -274,82 +286,136 @@ fn ns_order_fast(env: &env::Env) -> Vec<u32> {
                         _ => false,
                     };
                     if take {
-                        ks.push((2u64 << 40) | pi.a as u64);
+                        ks.push(pi.a);
                         if ks.len() == levels {
                             break;
                         }
                     }
                     t = pi.b;
                 }
-                paths.push(ks);
+                spaced = ks.is_empty() || fallback == 1;
             } else if let Some(key) = domain_group(env.main.n(), ty) {
                 let n = (groups.len() + domains.len()) as u32;
                 gid.push(*domains.entry(key).or_insert(n));
                 continue;
             }
         }
-        let raw = env.consts.name(first);
-        chain.clear();
-        if (raw as usize) < env.st.name_canon.len() {
-            let mut x = env.st.name_canon[raw as usize];
-            while x != susz::canon::ANON {
-                chain.push(x);
-                x = cn.pre[x as usize];
+        let mut space = 0u32;
+        if spaced {
+            let raw = env.consts.name(first);
+            chain.clear();
+            if (raw as usize) < env.st.name_canon.len() {
+                let mut x = env.st.name_canon[raw as usize];
+                while x != susz::canon::ANON {
+                    chain.push(x);
+                    x = cn.pre[x as usize];
+                }
             }
-        }
-        // the dotted form's pieces: string components split at '.' too
-        pcs.clear();
-        for &c in chain.iter().rev() {
-            match key_of(c) {
-                K::S(b) => pcs.extend(b.split(|&ch| ch == b'.').map(K::S)),
-                k => pcs.push(k),
+            // the dotted form's pieces: string components split at '.' too
+            pcs.clear();
+            for &c in chain.iter().rev() {
+                match key_of(c) {
+                    K::S(b) => pcs.extend(b.split(|&ch| ch == b'.').map(K::S)),
+                    k => pcs.push(k),
+                }
             }
+            if pcs.is_empty() {
+                pcs.push(K::S(b"[anonymous]"));
+            }
+            let mut comps: &[K] = &pcs;
+            if comps.len() >= 2 && comps[0] == K::S(b"_private") {
+                // `_private.<module>.0.<name>`: the name after the first lone 0
+                let rest = &comps[1..];
+                let z = (1..rest.len().saturating_sub(1)).find(|&i| matches!(rest[i], K::N(0) | K::S(b"0")));
+                comps = match z { Some(i) => &rest[i + 1..], None => rest };
+            }
+            let ns = if comps.len() > 1 { &comps[..comps.len() - 1] } else { comps };
+            let k = match ns.len() {
+                0 => (K::S(b""), None),
+                1 => (ns[0], None),
+                _ => (ns[0], Some(ns[1])),
+            };
+            let n = (groups.len() + domains.len()) as u32;
+            space = *groups.entry(k).or_insert(n);
         }
-        if pcs.is_empty() {
-            pcs.push(K::S(b"[anonymous]"));
+        if levels == 0 {
+            gid.push(space);
+            continue;
         }
-        let mut comps: &[K] = &pcs;
-        if comps.len() >= 2 && comps[0] == K::S(b"_private") {
-            // `_private.<module>.0.<name>`: the name after the first lone 0
-            let rest = &comps[1..];
-            let z = (1..rest.len().saturating_sub(1)).find(|&i| matches!(rest[i], K::N(0) | K::S(b"0")));
-            comps = match z { Some(i) => &rest[i + 1..], None => rest };
-        }
-        let ns = if comps.len() > 1 { &comps[..comps.len() - 1] } else { comps };
-        let k = match ns.len() {
-            0 => (K::S(b""), None),
-            1 => (ns[0], None),
-            _ => (ns[0], Some(ns[1])),
+        let mut at = 0u32;
+        let mut len = ks.len();
+        let mut step = |at: u32, key: u32, kind: u8| {
+            *tree.entry((at, key, kind)).or_insert_with(|| {
+                parent.push(at);
+                parent.len() as u32 - 1
+            })
         };
-        let n = (groups.len() + domains.len()) as u32;
-        gid.push(*groups.entry(k).or_insert(n));
+        for &k in &ks {
+            at = step(at, k, DOMAIN);
+        }
+        if spaced {
+            at = step(at, space, SPACE);
+            len += 1;
+        }
+        // a path that stops early ends at a child of its own, so that no
+        // declaration ends at a node with children
+        if len < depth {
+            at = step(at, 0, END);
+        }
+        ends.push(at);
     }
     if levels != 0 {
-        // gid currently holds the namespace group of every declaration.
-        let depth = levels + 1;
-        let mut maps: Vec<rustc_hash::FxHashMap<(u32, u64), u32>> = (0..depth).map(|_| Default::default()).collect();
-        let mut keyed: Vec<(Vec<u32>, u32)> = Vec::with_capacity(nd);
-        for (i, d) in (0..nd as u32).enumerate() {
-            let mut p = std::mem::take(&mut paths[i]);
-            let ns = (1u64 << 40) | gid[i] as u64;
-            if p.is_empty() || fallback == 1 {
-                p.push(ns);
-            }
-            p.resize(depth, 0);
-            let mut r = vec![0u32; depth];
-            let mut parent = 0u32;
-            for l in 0..depth {
-                let n = maps[l].len() as u32;
-                r[l] = *maps[l].entry((parent, p[l])).or_insert(n);
-                parent = r[l];
-            }
-            keyed.push((r, d));
-        }
-        keyed.sort_by(|x, y| x.0.cmp(&y.0));
+        // Order: a walk of the tree that takes a node's children in the
+        // order they were made, with file order among the declarations
+        // that end at one node.
+        drop(tree);
+        let nn = parent.len();
         if std::env::var_os("SK_GROUP_STATS").is_some() {
-            eprintln!("SK_GROUP {spec:?}: groups per level {:?}", maps.iter().map(|m| m.len()).collect::<Vec<_>>());
+            eprintln!("SK_GROUP {spec:?}: {nn} nodes for {nd} declarations");
         }
-        return keyed.into_iter().map(|x| x.1).collect();
+        // children by parent; a stable counting sort keeps them in order
+        let mut first = vec![0u32; nn + 1];
+        for &p in &parent[1..] {
+            first[p as usize + 1] += 1;
+        }
+        for i in 0..nn {
+            first[i + 1] += first[i];
+        }
+        let mut kids = vec![0u32; nn - 1];
+        let mut fill = first.clone();
+        for n in 1..nn {
+            let p = parent[n] as usize;
+            kids[fill[p] as usize] = n as u32;
+            fill[p] += 1;
+        }
+        drop(parent);
+        // fill: now each node's place in the walk
+        let rank = &mut fill;
+        let mut stack = vec![0u32];
+        let mut next = 0u32;
+        while let Some(n) = stack.pop() {
+            rank[n as usize] = next;
+            next += 1;
+            let (a, b) = (first[n as usize] as usize, first[n as usize + 1] as usize);
+            stack.extend(kids[a..b].iter().rev());
+        }
+        drop(kids);
+        // stable counting sort of the declarations by their node's place
+        let start = &mut first;
+        start.fill(0);
+        for &e in &ends {
+            start[rank[e as usize] as usize + 1] += 1;
+        }
+        for i in 0..nn {
+            start[i + 1] += start[i];
+        }
+        let mut out = vec![0u32; nd];
+        for (d, &e) in ends.iter().enumerate() {
+            let r = rank[e as usize] as usize;
+            out[start[r] as usize] = d as u32;
+            start[r] += 1;
+        }
+        return out;
     }
     // stable counting sort by group (groups in order of first appearance)
     let ng = groups.len() + domains.len();
