@@ -11801,11 +11801,15 @@ impl Worker {
 
     /// Wide lambdas can be reused by name in checked inference. Opening
     /// the binder first puts its fresh variable in the body's cache key
-    /// and can duplicate the work of checking the whole lambda.
+    /// and can duplicate the work of checking the whole lambda. Past 63
+    /// variables, the lambda's or its body's, the body has no used-entries
+    /// key (a 64-bit mask): each fresh variable would make it a new term
+    /// to the caches (rh-heq: one proof with lambdas at range 63 whose
+    /// bodies reach 64 made 53% more values, +15% peak memory).
     #[inline(always)]
     fn check_lambda_arg(&mut self, t: u32) -> bool {
         let n = self.node(t);
-        is_lam(n.kind) && !self.deep_zone && (n.rng <= 63 || !self.p2())
+        is_lam(n.kind) && !self.deep_zone && n.rng <= 63 && self.trng(n.b) <= 63
     }
 
     /// Open one binder against its expected type. Infer the body through
