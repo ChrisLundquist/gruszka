@@ -653,7 +653,7 @@ fn write_kompot(
                 }
             }
             match t.lock().unwrap().take() {
-                Some(t) => kompot::Trace { uncarryable: t.uncarryable, recheck: false, untraced: false, reads: t.reads, absent: t.absent },
+                Some(t) => kompot::Trace { uncarryable: t.uncarryable, recheck: t.recheck, untraced: false, reads: t.reads, absent: t.absent },
                 None => kompot::Trace::default(),
             }
         })

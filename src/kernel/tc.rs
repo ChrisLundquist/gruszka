@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 mod frames;
 mod ground;
 mod names;
+mod natdef;
 mod region;
 mod rules;
 pub(crate) mod spines;
@@ -12138,6 +12139,15 @@ impl Worker {
                     self.self_vis = 4;
                 }
                 self.check_value(*value, c.ty)?;
+                // a Nat operation the kernel computes natively: its body
+                // must compute the same (tc/natdef.rs), before anything
+                // of this declaration is kept for later ones
+                if *safety == 0 {
+                    let op = self.env.nat_op(&self.tr, first);
+                    if (1..=NAT_OPS.len() as u8).contains(&op) {
+                        self.nat_def_check(*value, op as usize - 1)?;
+                    }
+                }
                 if *safety == 0 && *value < self.mlen && self.open_facts_on() {
                     self.open_record(first, *value, c.ty);
                 }

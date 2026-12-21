@@ -826,6 +826,8 @@ impl<T: Copy> Sealed<T> {
 #[derive(Default, Clone, Debug)]
 pub struct Trace {
     pub uncarryable: bool,
+    /// Kompot's recheck flag: neither layer carries the declaration
+    pub recheck: bool,
     /// `const << 2 | part`, sorted, no duplicates
     pub reads: Vec<u64>,
     /// indexes into `BUILTINS`, sorted, no duplicates
@@ -839,6 +841,7 @@ struct TraceBuf {
     touched: Vec<u32>,
     absent: Vec<u32>,
     uncarryable: bool,
+    recheck: bool,
     /// the rows the declaration itself declares
     own: (u32, u32),
     /// the trap (`--kompot-trap`, the sample of `--drink`): the parts
@@ -917,6 +920,8 @@ impl Tracer {
     pub fn is_uncarryable(&self) -> bool {
         false
     }
+    #[inline(always)]
+    pub fn recheck(&self) {}
     #[inline(always)]
     pub fn begin(&self, _first: u32, _n: u32, _trap: Option<&[u64]>) {}
     pub fn take(&self) -> Trace {
@@ -1053,6 +1058,17 @@ impl Tracer {
     pub fn is_uncarryable(&self) -> bool {
         self.on() && self.b().uncarryable
     }
+    /// The declaration is checked again wherever it is met, never carried
+    /// (Kompot's recheck flag, which stops the trace layer and the static
+    /// key): its verdict rests on constants the check looks up by a name
+    /// of its own making that the static key's table of implied names
+    /// does not list (a Nat operation's definition, checked against
+    /// equations stated with other operations).
+    pub fn recheck(&self) {
+        if self.on() {
+            self.b().recheck = true;
+        }
+    }
     /// A new declaration, declaring rows [first, first + n); with `trap`,
     /// the read entries (`const << 2 | part`) it may read: a carried
     /// trace, its closure materialized (`susz kompot carry`). Any read of
@@ -1095,6 +1111,7 @@ impl Tracer {
             b.touched.clear();
             b.absent.clear();
             b.uncarryable = false;
+            b.recheck = false;
             b.own = (first, first + n);
         }
     }
@@ -1114,7 +1131,7 @@ impl Tracer {
         reads.sort_unstable();
         let mut absent = b.absent.clone();
         absent.sort_unstable();
-        Trace { uncarryable: b.uncarryable, reads, absent }
+        Trace { uncarryable: b.uncarryable, recheck: b.recheck, reads, absent }
     }
 }
 }
@@ -1226,6 +1243,12 @@ pub struct Known {
     pub quot_ind: u32,
     /// Nat binary operations, in `NatOp` order.
     pub nat_ops: [u32; 14],
+    /// `Nat.pred`, which no rule computes: the equations `Nat.sub`'s
+    /// definition is checked against are stated with it (tc/natdef.rs)
+    pub nat_pred: u32,
+    /// `Nat.pred` is a safe definition with no universe parameters and the
+    /// type `Nat → Nat`, Nat the built-in
+    pub nat_pred_ok: bool,
     /// `Nat` is the built-in inductive (`Nat : Type`, constructors
     /// `Nat.zero : Nat` and `Nat.succ : Nat → Nat`): a Nat literal's type
     /// and the kernel's Nat rules need it (issue #5)
@@ -1890,6 +1913,8 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         quot_lift: find(&["Quot", "lift"]),
         quot_ind: find(&["Quot", "ind"]),
         nat_ops: [NONE; 14],
+        nat_pred: find(&["Nat", "pred"]),
+        nat_pred_ok: false,
         nat_ok: false,
         string_ok: false,
         string_expand_ok: false,
@@ -2082,6 +2107,12 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             && matches!(c.kind, CKind::Defn { safety: 0, .. })
             && is_arrow(c.ty, &is_nat, &|u| is_arrow(u, &is_nat, &|t| is_const(t, res)))
     };
+    // `Nat.pred` as the equations of `Nat.sub` need it (a function of its
+    // own sig, which the check of `Nat.sub`'s definition reads)
+    known.nat_pred_ok = known.nat_ok
+        && row(known.nat_pred).is_some_and(|c| {
+            c.lparams.is_empty() && matches!(c.kind, CKind::Defn { safety: 0, .. }) && is_arrow(c.ty, &is_nat, &is_nat)
+        });
     let mut nat_op = vec![0u8; ld.consts.len()];
     for (i, c) in ld.consts.iter().enumerate() {
         let cn = st.name_canon[c.name as usize];
