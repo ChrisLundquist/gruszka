@@ -2515,9 +2515,6 @@ impl Worker {
             self.sess_end = false;
         }
         self.back_mode = !end && back;
-        if self.back_mode {
-            SESS_BACK.fetch_add(1, Ordering::Relaxed);
-        }
         if d != u32::MAX && (self.sess_hi == u32::MAX || d > self.sess_hi) {
             self.sess_hi = d;
         }
@@ -11952,6 +11949,9 @@ impl Worker {
             SESS_BACK_BLOCK.fetch_add(1, Ordering::Relaxed);
             self.sess_end = true;
             self.reset(d);
+        }
+        if self.back_mode {
+            SESS_BACK.fetch_add(1, Ordering::Relaxed);
         }
         self.deep_races.clear();
         self.rr_memo.clear();
