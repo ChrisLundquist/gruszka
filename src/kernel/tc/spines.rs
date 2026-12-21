@@ -23,6 +23,19 @@ pub const SPINE_WORDS: usize = 1 << 32;
 pub struct Spines {
     /// per spine: a header (length | flags) followed by its elims
     d: super::super::env::Slab<u32>,
+    first: Table,
+    later: Vec<Table>,
+    /// Moving entries in any table invalidates rollback by slot.
+    pub grows: u32,
+}
+
+// Keep the common small session in one table. Beyond it use a
+// separate table for each range of argument ids.
+const FIRST: usize = 1 << 16;
+const GROUP_BITS: u32 = 13;
+
+#[derive(Default)]
+struct Table {
     /// neutral values by head and elims; open addressing with linear
     /// probing: (hash tag, value id). Milestone 56: the tag is the hash's
     /// high word, whose top `bits` bits are the entry's home slot (`home`),
@@ -30,13 +43,11 @@ pub struct Spines {
     /// their values and spines.
     tab: Vec<(u32, u32)>,
     n: usize,
+    limit: usize,
     bits: u32,
     /// slots written since the table was last empty (see `mark`)
     dirty: Vec<u32>,
     dirty_over: bool,
-    /// milestone 36: growths of `tab` (a region's slots are undone only
-    /// when it did not grow since the region opened)
-    pub grows: u32,
 }
 
 #[inline(always)]
@@ -66,7 +77,11 @@ fn tag_of(h: u64) -> u32 {
 }
 
 /// Where a missing neutral goes in the table (see `Spines::find`).
-pub struct Slot(usize, u32);
+pub struct Slot {
+    group: u32,
+    index: usize,
+    tag: u32,
+}
 
 impl Spines {
     /// Milestone 15: the header word of spine `s`, read without a bounds
@@ -108,24 +123,52 @@ impl Spines {
     pub fn set_flags(&mut self, s: u32, f: u32) {
         self.d[s as usize] |= f;
     }
-    /// neutral values in the table
     /// Milestone 19: the spine words in a reserved range (`Slab`).
     pub fn new(cap: usize) -> Spines {
         Spines { d: super::super::env::Slab::new(cap), ..Default::default() }
     }
     /// bytes held by entries (words and table slots in use)
     pub fn bytes(&self) -> usize {
-        self.d.len() * 4 + self.n * 16
+        self.d.len() * 4 + self.tables().map(|t| t.n).sum::<usize>() * 16
     }
     /// milestone 37: bytes held (room included)
     pub fn held_bytes(&self) -> usize {
-        self.d.held_bytes() + self.tab.capacity() * 8
+        self.d.held_bytes() + self.later.capacity() * std::mem::size_of::<Table>()
+            + self.tables().map(|t| t.tab.capacity() * 8).sum::<usize>()
     }
 
-    /// Empties the table, keeping at most `keep` bytes of room for each part.
+    /// Release later tables at a session boundary. Keep at most `keep`
+    /// bytes of room each for the spine arena and the first table.
     pub fn clear(&mut self, keep: usize) {
         self.d.clear();
         self.d.shrink(keep);
+        self.later = Vec::new();
+        self.first.clear(keep);
+        self.grows = 0;
+    }
+
+    fn tables(&self) -> impl Iterator<Item = &Table> {
+        std::iter::once(&self.first).chain(&self.later)
+    }
+
+    #[inline]
+    fn table(&self, group: usize) -> &Table {
+        if group == 0 { &self.first } else { &self.later[group - 1] }
+    }
+
+    #[inline]
+    fn table_mut(&mut self, group: usize) -> &mut Table {
+        if group == 0 { &mut self.first } else { &mut self.later[group - 1] }
+    }
+}
+
+impl Table {
+    #[inline]
+    fn full(&self) -> bool {
+        self.n >= self.limit
+    }
+
+    fn clear(&mut self, keep: usize) {
         let n = self.n;
         self.n = 0;
         let max = ((keep / 8).next_power_of_two() / 2).max(1 << 10);
@@ -133,6 +176,7 @@ impl Spines {
             let len = (n * 4).next_power_of_two().clamp(1 << 10, max);
             self.tab = vec![FREE; len];
             self.bits = len.trailing_zeros();
+            self.limit = len / 2;
             self.reset_dirty();
         } else if n > 0 || !self.dirty.is_empty() || self.dirty_over {
             self.empty_slots();
@@ -170,8 +214,9 @@ impl Spines {
         self.reset_dirty();
         debug_assert!(self.tab.iter().all(|e| *e == FREE), "a slot written but not listed");
     }
+}
 
-
+impl Spines {
     /// SK_POISON: shift the next ids by one word.
     pub fn poison(&mut self) {
         self.d.push(0);
@@ -208,23 +253,77 @@ impl Spines {
         h
     }
 
-    fn grow(&mut self, vals: &[super::Rec]) {
-        self.grows = self.grows.wrapping_add(1);
+    // The larger of the last two argument ids often belongs to the
+    // current allocation range. It selects a table only. Compare the
+    // complete key within that table, independent of the base split.
+    #[inline]
+    fn group(&self, base: u32, extra: &[u32]) -> usize {
+        let id = match extra {
+            [.., a, b] => *a.max(b),
+            [b] => (*b).max(self.args(base).last().copied().unwrap_or(0)),
+            [] => match self.args(base) {
+                [.., a, b] => *a.max(b),
+                [a] => *a,
+                _ => 0,
+            },
+        };
+        // A projection is not a value id. Leave its key in the first table.
+        if id as usize >= FIRST && id & PROJ_BIT == 0 {
+            1 + ((id as usize - FIRST) >> GROUP_BITS)
+        } else {
+            0
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, group: usize, vals: &[super::Rec]) {
+        if group > self.later.len() {
+            self.later.resize_with(group, Table::default);
+        }
+        // Allocating a table cannot invalidate another table's slots.
+        if self.table(group).n != 0 {
+            self.grows = self.grows.saturating_add(1);
+        }
+        self.table_mut(group).grow(group != 0);
+        self.check_group(vals, group);
+    }
+
+    #[inline]
+    fn check_group(&self, _vals: &[super::Rec], _group: usize) {
+        #[cfg(debug_assertions)]
+        for &(tag, v) in &self.table(_group).tab {
+            if v != EMPTY {
+                let Val::Neu { head, spine } = _vals[v as usize].v else { unreachable!() };
+                assert_eq!(tag, tag_of(self.hash(head, spine, &[])));
+                assert_eq!(self.group(spine, &[]), _group);
+            }
+        }
+    }
+}
+
+impl Table {
+    fn grow(&mut self, later: bool) {
         let old = std::mem::take(&mut self.tab);
-        let len = (old.len() * 2).max(1 << 10);
+        let span = 1 << GROUP_BITS;
+        // Wait for a populated range before reserving a full table.
+        // Later tables are released together at the session boundary.
+        let len = if later && old.len() == span / 4 {
+            2 * span
+        } else {
+            (old.len() * 2).max(1 << 10)
+        };
         self.tab = vec![FREE; len];
         self.bits = len.trailing_zeros();
+        self.limit = if later && len == 2 * span { len * 5 / 8 } else { len / 2 };
         self.reset_dirty();
-        // Doubling a half-full table leaves it a quarter full. The
-        // one-eighth dirty list would overflow during the rehash, so
-        // skip building it. The initial allocation is still sparse.
-        self.dirty_over = !old.is_empty();
+        // Only the first table survives a session clear. On doubling
+        // it already exceeds the dirty list budget.
+        self.dirty_over = later || !old.is_empty();
         let mask = len - 1;
         // milestone 56: by the tags alone (a rehash read each entry's value
         // and spine: two cache misses per entry, 10-12% of the samples on
         // ch294002m0, sch0_4 and kE4Parse)
         for &(t, v) in old.iter().filter(|e| e.1 != EMPTY) {
-            self.debug_home(vals, t, v);
             let mut j = self.home(t);
             while self.tab[j].1 != EMPTY {
                 j = (j + 1) & mask;
@@ -241,37 +340,34 @@ impl Spines {
         debug_assert!(self.bits >= 1 && self.bits <= 32);
         (t >> (32 - self.bits)) as usize
     }
-    /// Debug builds: entry `(t, v)` carries `v`'s hash.
-    #[inline(always)]
-    fn debug_home(&self, _vals: &[super::Rec], _t: u32, _v: V) {
-        #[cfg(debug_assertions)]
-        {
-            let Val::Neu { head, spine } = _vals[_v as usize].v else { unreachable!() };
-            assert_eq!(_t, tag_of(self.hash(head, spine, &[])), "spine table: the tag of value {_v}");
-        }
-    }
+}
 
+impl Spines {
     /// The neutral value `head` applied to spine `base` (EMPTY: none) and
     /// then `extra` (not both empty): `Ok(value)` when it exists, else where
     /// to put it (`add`, with no other call in between).
     pub fn find(&mut self, vals: &[super::Rec], head: Head, base: u32, extra: &[u32]) -> Result<V, Slot> {
-        if (self.n + 1) * 2 > self.tab.len() {
-            self.grow(vals);
+        // Before FIRST every live argument selects the first table.
+        let group = if vals.len() <= FIRST { 0 } else { self.group(base, extra) };
+        debug_assert_eq!(group, self.group(base, extra));
+        if group > self.later.len() || self.table(group).full() {
+            self.grow(group, vals);
         }
+        let table = self.table(group);
         let bl = self.len(base);
         let n = bl + extra.len();
         let h = self.hash(head, base, extra);
         let tag = tag_of(h);
-        let mask = self.tab.len() - 1;
-        let mut j = (h >> (64 - self.bits)) as usize;
+        let mask = table.tab.len() - 1;
+        let mut j = (h >> (64 - table.bits)) as usize;
         loop {
-            debug_assert!(j < self.tab.len());
+            debug_assert!(j < table.tab.len());
             // SAFETY: j is masked by tab.len() - 1 (a power of two)
-            let (t, v) = unsafe { *self.tab.get_unchecked(j) };
+            let (t, v) = unsafe { *table.tab.get_unchecked(j) };
             if v == EMPTY {
                 #[cfg(feature = "cnt")]
                 loc::record(vals.len(), head, self.args(base), extra, false);
-                return Err(Slot(j, tag));
+                return Err(Slot { group: group as u32, index: j, tag });
             }
             if t == tag {
                 debug_assert!((v as usize) < vals.len());
@@ -327,16 +423,17 @@ impl Spines {
 
     /// Records the new neutral value `v` at the slot `find` returned
     /// (returned: milestone 36 logs it).
-    pub fn add(&mut self, slot: Slot, v: V) -> usize {
-        self.tab[slot.0] = (slot.1, v);
-        self.mark(slot.0);
-        self.n += 1;
-        slot.0
+    pub fn add(&mut self, slot: Slot, v: V) -> (u32, u32) {
+        let t = self.table_mut(slot.group as usize);
+        t.tab[slot.index] = (slot.tag, v);
+        t.mark(slot.index);
+        t.n += 1;
+        (slot.group, slot.index as u32)
     }
 
-    /// Milestone 36 (checks): the values in the table.
+    /// Milestone 36 (checks): the values in all tables.
     pub fn entries(&self) -> impl Iterator<Item = u32> + '_ {
-        self.tab.iter().filter(|e| e.1 != EMPTY).map(|e| e.1)
+        self.tables().flat_map(|t| &t.tab).filter(|e| e.1 != EMPTY).map(|e| e.1)
     }
     /// Milestone 36: words of the spine arena (a region's mark).
     pub fn words(&self) -> usize {
@@ -350,10 +447,11 @@ impl Spines {
     /// Milestone 36: frees the slot `add` took. Undone in the reverse order
     /// of the adds, with no growth in between, linear probing returns to
     /// the exact table before them.
-    pub fn unadd(&mut self, slot: usize) {
-        debug_assert!(self.tab[slot].1 != EMPTY);
-        self.tab[slot] = FREE;
-        self.n -= 1;
+    pub fn unadd(&mut self, group: u32, slot: u32) {
+        let t = self.table_mut(group as usize);
+        debug_assert!(t.tab[slot as usize].1 != EMPTY);
+        t.tab[slot as usize] = FREE;
+        t.n -= 1;
     }
     /// Milestone 37: takes the neutral value `v` out of the table, if there
     /// (backward-shift deletion: later entries of its probe run move up, so
@@ -361,14 +459,16 @@ impl Spines {
     /// is bumped, so open regions do not undo by slot any more.
     pub fn remove_value(&mut self, vals: &[super::Rec], v: V) {
         let Val::Neu { head, spine } = vals[v as usize].v else { return };
-        if self.tab.is_empty() {
+        let group = self.group(spine, &[]);
+        if group > self.later.len() || self.table(group).n == 0 {
             return;
         }
-        let mask = self.tab.len() - 1;
         let h = self.hash(head, spine, &[]);
-        let mut i = (h >> (64 - self.bits)) as usize;
+        let table = self.table(group);
+        let mask = table.tab.len() - 1;
+        let mut i = (h >> (64 - table.bits)) as usize;
         loop {
-            let e = self.tab[i].1;
+            let e = table.tab[i].1;
             if e == EMPTY {
                 return;
             }
@@ -377,29 +477,49 @@ impl Spines {
             }
             i = (i + 1) & mask;
         }
-        self.grows = self.grows.wrapping_add(1);
-        self.n -= 1;
+        self.grows = self.grows.saturating_add(1);
+        self.table_mut(group).n -= 1;
         let mut k = i;
         loop {
             k = (k + 1) & mask;
-            let (t, x) = self.tab[k];
+            let table = self.table(group);
+            let (t, x) = table.tab[k];
             if x == EMPTY {
-                self.tab[i] = FREE;
+                self.table_mut(group).tab[i] = FREE;
                 return;
             }
-            self.debug_home(vals, t, x);
-            let home = self.home(t);
+            #[cfg(debug_assertions)]
+            {
+                let Val::Neu { head, spine } = vals[x as usize].v else { unreachable!() };
+                assert_eq!(t, tag_of(self.hash(head, spine, &[])));
+                assert_eq!(self.group(spine, &[]), group);
+            }
+            let home = table.home(t);
             // x may move to i unless its home lies cyclically in (i, k]
             if (k.wrapping_sub(home) & mask) >= (k.wrapping_sub(i) & mask) {
-                self.tab[i] = (t, x);
-                self.mark(i);
+                let table = self.table_mut(group);
+                table.tab[i] = (t, x);
+                table.mark(i);
                 i = k;
             }
         }
     }
+
+    /// Milestone 36: remove values at or above a rollback mark.
+    pub fn rebuild_below(&mut self, vals: &[super::Rec], vm: u32) {
+        for group in 0..=self.later.len() {
+            if self.table(group).n != 0 {
+                self.table_mut(group).rebuild_below(vm);
+                self.check_group(vals, group);
+            }
+        }
+    }
+}
+
+impl Table {
     /// Milestone 36: the table with only the values below `vm` (after a
     /// growth inside a region: its slots moved).
-    pub fn rebuild_below(&mut self, vals: &[super::Rec], vm: u32) {
+    fn rebuild_below(&mut self, vm: u32) {
         let old = std::mem::take(&mut self.tab);
         let len = old.len().max(1 << 10);
         self.tab = vec![FREE; len];
@@ -408,7 +528,6 @@ impl Spines {
         self.n = 0;
         let mask = len - 1;
         for &(t, v) in old.iter().filter(|e| e.1 != EMPTY && e.1 < vm) {
-            self.debug_home(vals, t, v);
             let mut j = self.home(t);
             while self.tab[j].1 != EMPTY {
                 j = (j + 1) & mask;
@@ -426,6 +545,71 @@ mod tests {
     use super::super::{Memo, Rec};
 
     #[test]
+    fn a_miss_in_a_new_range_keeps_live_slots() {
+        let mut sp = Spines::new(256);
+        let mut vals = vec![Rec { v: Val::Sort(0), m: Memo::NEW }; FIRST];
+        let h = Head::Const(1, 0);
+        let edge = FIRST as u32;
+        let args = [edge - 1, 0];
+        let home = sp.find(&vals, h, EMPTY, &args).unwrap_err();
+        let spine = sp.make(EMPTY, &args);
+        vals.push(Rec { v: Val::Neu { head: h, spine }, m: Memo::NEW });
+        let (group, slot) = sp.add(home, edge);
+        let before = sp.grows;
+        // A read-only probe may allocate the next table. All existing
+        // indices still identify the same entries.
+        assert!(sp.find(&vals, h, EMPTY, &[edge, 0]).is_err());
+        assert_eq!(sp.grows, before);
+        assert_eq!(sp.find(&vals, h, EMPTY, &args).ok(), Some(edge));
+        sp.unadd(group, slot);
+        assert!(sp.find(&vals, h, EMPTY, &args).is_err());
+    }
+
+    #[test]
+    fn tables_follow_the_last_two_arguments_across_splits_and_removal() {
+        let mut sp = Spines::new(1 << 16);
+        let h = Head::Const(0, 0);
+        let high = FIRST as u32;
+        let empty = Rec { v: Val::Sort(0), m: Memo::NEW };
+        let mut vals = vec![empty; 2 * high as usize + 3];
+        let start = vals.len() as u32;
+        let cases = [
+            [high, 1, 2],
+            [1, high, 2],
+            [1, 2, high],
+            [1, high, 2 * high],
+            [1, 2 * high, PROJ_BIT | 1],
+        ];
+        let mut undo = Vec::new();
+        for xs in &cases {
+            let slot = sp.find(&vals, h, EMPTY, xs).unwrap_err();
+            let spine = sp.make(EMPTY, xs);
+            let id = vals.len() as u32;
+            vals.push(Rec { v: Val::Neu { head: h, spine }, m: Memo::NEW });
+            undo.push(sp.add(slot, id));
+        }
+        for (i, xs) in cases.iter().enumerate() {
+            for k in 0..=xs.len() {
+                let base = if k == 0 { EMPTY } else { sp.make(EMPTY, &xs[..k]) };
+                assert_eq!(sp.find(&vals, h, base, &xs[k..]).ok(), Some(start + i as u32));
+            }
+        }
+        let (group, slot) = undo.pop().unwrap();
+        sp.unadd(group, slot);
+        sp.remove_value(&vals, start + 1);
+        sp.rebuild_below(&vals, start + 3);
+        for (i, xs) in cases.iter().enumerate() {
+            let expected = matches!(i, 0 | 2).then_some(start + i as u32);
+            assert_eq!(sp.find(&vals, h, EMPTY, xs).ok(), expected);
+        }
+        sp.clear(1 << 20);
+        assert!(sp.entries().next().is_none());
+        for xs in cases {
+            assert!(sp.find(&vals, h, EMPTY, &xs).is_err());
+        }
+    }
+
+    #[test]
     fn growth_skips_dirty_slots_then_clears_and_reuses() {
         let mut sp = Spines::new(4096);
         let mut vals = Vec::new();
@@ -436,25 +620,25 @@ mod tests {
             vals.push(Rec { v: Val::Neu { head, spine }, m: Memo::NEW });
             sp.add(slot, v);
             if v == 0 {
-                assert_eq!(sp.dirty.len(), 1);
+                assert_eq!(sp.first.dirty.len(), 1);
             }
         }
-        assert!(sp.dirty_over && sp.dirty.is_empty());
+        assert!(sp.first.dirty_over && sp.first.dirty.is_empty());
         assert_eq!(sp.find(&vals, Head::Const(42, 0), EMPTY, &[0]).ok(), Some(42));
         for v in 0..513 {
             sp.remove_value(&vals, v);
         }
-        assert_eq!(sp.n, 0);
-        assert!(sp.dirty_over && sp.dirty.is_empty());
+        assert_eq!(sp.first.n, 0);
+        assert!(sp.first.dirty_over && sp.first.dirty.is_empty());
         sp.clear(1 << 20);
-        assert!(!sp.dirty_over && sp.entries().next().is_none());
+        assert!(!sp.first.dirty_over && sp.entries().next().is_none());
         vals.clear();
         let head = Head::Const(42, 0);
         let slot = sp.find(&vals, head, EMPTY, &[1]).unwrap_err();
         let spine = sp.make(EMPTY, &[1]);
         vals.push(Rec { v: Val::Neu { head, spine }, m: Memo::NEW });
         sp.add(slot, 0);
-        assert_eq!(sp.dirty.len(), 1);
+        assert_eq!(sp.first.dirty.len(), 1);
         assert_eq!(sp.find(&vals, head, EMPTY, &[1]).ok(), Some(0));
         sp.clear(1 << 20);
         assert!(sp.entries().next().is_none());

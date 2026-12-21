@@ -3739,8 +3739,8 @@ impl Worker {
                 }
                 let s = self.sp.make(base, extra);
                 let v = self.mk(Val::Neu { head, spine: s })?;
-                let j = self.sp.add(slot, v);
-                self.ulog(Undo::Sp(j as u32));
+                let (group, slot) = self.sp.add(slot, v);
+                self.ulog(Undo::Sp(group, slot));
                 Ok(v)
             }
         }
