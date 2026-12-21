@@ -1767,7 +1767,7 @@ fn used_entry_ids_do_not_wrap() {
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 8 workers), even when
+    // worker its own pair of block arenas (room for 9 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
@@ -1776,7 +1776,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 8).unwrap();
+        region().layout(env.main.len(), 9).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
