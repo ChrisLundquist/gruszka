@@ -312,10 +312,11 @@ reference would give count, so the race changes the time taken, never the
 verdict. Courant and Leroy's concurrent convertibility checker (POPL 2026)
 races at every node; Gruszka races whole strategies.
 
-**Workers keep related declarations together.** Declarations are grouped by
-namespace, and each worker takes a contiguous part of that order so that
-related proofs meet the same session. A worker that runs out takes half of
-the largest remaining part.
+**Workers keep related declarations together.** The scheduler groups
+declarations by a shared binder domain when it finds one near the start
+of the type. It groups the rest by namespace. Each worker takes a
+contiguous part of that order so that related proofs meet the same
+session. A worker that runs out takes half of the largest remaining part.
 
 [Inside the kernel](docs/architecture.md) describes the data, values,
 checking process and every soundness measure.

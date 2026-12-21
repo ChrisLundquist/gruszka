@@ -1687,6 +1687,30 @@ fn mark_wrong(
 /// Loads the file; with `part` (milestone 26) MAIN is read only up to the
 /// last target, each target's INDEX entry held to its record.
 pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, LoadError> {
+    load_into(bytes, part, |cap| region().main_cols(cap))
+}
+
+// Scheduling tests construct different MAINs concurrently with the
+// worker tests. Only the workers may use the process-wide node range.
+#[cfg(test)]
+pub(super) fn with_schedule_env(path: &str, check: impl FnOnce(&Env<'_>)) {
+    let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
+    let mut nodes = Vec::new();
+    let result = load_into(&bytes, None, |cap| {
+        nodes.resize(cap, Node::default());
+        Cols { n_ptr: nodes.as_mut_ptr(), cap, ..Cols::default() }
+    });
+    let Ok(env) = result else { panic!("load {path}") };
+    // Keep the allocation in scope, without moving it, through the check.
+    assert_eq!(env.main.n().as_ptr(), nodes.as_ptr());
+    check(&env);
+}
+
+fn load_into<'f>(
+    bytes: &'f [u8],
+    part: Option<&Part>,
+    main_cols: impl FnOnce(usize) -> Cols,
+) -> Result<Env<'f>, LoadError> {
     let file = susz::read::File::open(bytes).map_err(|f| {
         if f.class.declines() { LoadError::Decline(f.to_string()) } else { LoadError::Reject(f.to_string()) }
     })?;
@@ -1694,7 +1718,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
     let cap = |c: usize| c.min(bytes.len());
     let mut ld = Loader {
         // milestone 18: MAIN's nodes at the start of the term range
-        main: region().main_cols(cap(ne)),
+        main: main_cols(cap(ne)),
         side: Side::new(),
         lits: Vec::new(),
         file_lvls: Vec::with_capacity(cap(nl)),
