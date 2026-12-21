@@ -233,11 +233,56 @@ fn ns_order_fast(env: &env::Env) -> Vec<u32> {
     let mut gid: Vec<u32> = Vec::with_capacity(nd);
     let mut chain: Vec<u32> = Vec::new();
     let mut pcs: Vec<K> = Vec::new();
+    // The key is a path of up to `levels` binder domains, then the
+    // namespace group for a declaration with none. A finer key puts more
+    // boundaries in the order, and each used to end a session; with
+    // sessions kept across them (`Worker::back_ok`) the finer key wins.
+    // Prototype knob: SK_GROUP=<levels>[,<kinds>[,<walk>[,<fallback>]]]
+    //  levels: domains in the path (0: the single-domain key)
+    //  kinds: 0 constant and application domains, 1 every domain,
+    //         2 every domain but a sort
+    //  walk: leading binders looked at
+    //  fallback: 1 appends the namespace group to every path
+    let back = std::env::var("SK_BACK").map_or(true, |s| s != "0");
+    let spec: Vec<u32> = match std::env::var("SK_GROUP") {
+        Ok(s) => s.split(',').filter_map(|x| x.parse().ok()).collect(),
+        Err(_) if back => vec![8, 2],
+        Err(_) => Vec::new(),
+    };
+    let levels = if TRACING { 0 } else { spec.first().copied().unwrap_or(0) as usize };
+    let kinds = spec.get(1).copied().unwrap_or(0);
+    let walk = spec.get(2).copied().unwrap_or(16);
+    let fallback = spec.get(3).copied().unwrap_or(0);
+    let mut paths: Vec<Vec<u64>> = Vec::new();
     for d in 0..nd {
         let (first, _) = env.decl_rows[d];
         if !TRACING {
             let ty = env.consts.untraced(first).ty;
-            if let Some(key) = domain_group(env.main.n(), ty) {
+            if levels != 0 {
+                let nodes = env.main.n();
+                let mut ks: Vec<u64> = Vec::with_capacity(levels + 1);
+                let mut t = ty;
+                for _ in 0..walk {
+                    let Some(pi) = nodes.get(t as usize) else { break };
+                    if !env::is_pi(pi.kind) {
+                        break;
+                    }
+                    let take = match (kinds, nodes.get(pi.a as usize).map(|x| x.kind)) {
+                        (0, Some(env::CONST | env::APP)) => true,
+                        (1, Some(_)) => true,
+                        (2, Some(k)) => k != env::SORT,
+                        _ => false,
+                    };
+                    if take {
+                        ks.push((2u64 << 40) | pi.a as u64);
+                        if ks.len() == levels {
+                            break;
+                        }
+                    }
+                    t = pi.b;
+                }
+                paths.push(ks);
+            } else if let Some(key) = domain_group(env.main.n(), ty) {
                 let n = (groups.len() + domains.len()) as u32;
                 gid.push(*domains.entry(key).or_insert(n));
                 continue;
@@ -278,6 +323,33 @@ fn ns_order_fast(env: &env::Env) -> Vec<u32> {
         };
         let n = (groups.len() + domains.len()) as u32;
         gid.push(*groups.entry(k).or_insert(n));
+    }
+    if levels != 0 {
+        // gid currently holds the namespace group of every declaration.
+        let depth = levels + 1;
+        let mut maps: Vec<rustc_hash::FxHashMap<(u32, u64), u32>> = (0..depth).map(|_| Default::default()).collect();
+        let mut keyed: Vec<(Vec<u32>, u32)> = Vec::with_capacity(nd);
+        for (i, d) in (0..nd as u32).enumerate() {
+            let mut p = std::mem::take(&mut paths[i]);
+            let ns = (1u64 << 40) | gid[i] as u64;
+            if p.is_empty() || fallback == 1 {
+                p.push(ns);
+            }
+            p.resize(depth, 0);
+            let mut r = vec![0u32; depth];
+            let mut parent = 0u32;
+            for l in 0..depth {
+                let n = maps[l].len() as u32;
+                r[l] = *maps[l].entry((parent, p[l])).or_insert(n);
+                parent = r[l];
+            }
+            keyed.push((r, d));
+        }
+        keyed.sort_by(|x, y| x.0.cmp(&y.0));
+        if std::env::var_os("SK_GROUP_STATS").is_some() {
+            eprintln!("SK_GROUP {spec:?}: groups per level {:?}", maps.iter().map(|m| m.len()).collect::<Vec<_>>());
+        }
+        return keyed.into_iter().map(|x| x.1).collect();
     }
     // stable counting sort by group (groups in order of first appearance)
     let ng = groups.len() + domains.len();
