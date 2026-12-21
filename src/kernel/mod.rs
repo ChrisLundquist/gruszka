@@ -1181,11 +1181,18 @@ pub fn run() {
     // Groups follow first appearance, with file order inside each.
     // SK_ORDER=file keeps file order throughout. The kept caches are
     // stamped with declaration indices, so any order is sound.
+    let mem_phases = std::env::var_os("SK_MEM_REPORT").is_some();
+    if mem_phases {
+        eprintln!("MEM loaded: {:.1} MiB", rss_now() as f64 / 1048576.0);
+    }
     let order: Vec<u32> = match std::env::var("SK_ORDER").as_deref() {
         Ok("file") => (0..nd as u32).collect(),
         Ok("ns") | Err(_) => ns_order_fast(env),
         Ok(o) => { eprintln!("SK_ORDER={o}: expected file or ns"); std::process::exit(2) }
     };
+    if mem_phases {
+        eprintln!("MEM ordered: {:.1} MiB", rss_now() as f64 / 1048576.0);
+    }
     // milestone 26: a subset check checks the targets, and before the last
     // of them the inductive blocks and the quotient package (reduction
     // relies on the rules they add). Every other declaration read is
