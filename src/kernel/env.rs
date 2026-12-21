@@ -1471,6 +1471,13 @@ impl<'a> Visit<'a> for Loader {
     }
     #[inline(always)]
     fn expr(&mut self, _id: u32, x: &Expr<'a>) -> Result<(), ()> {
+        // The columns were sized from the trailer's count. Past it a push
+        // is dropped and its id stays undefined, so nothing later may be
+        // decoded against it. The reader still reports the wrong count,
+        // and a partial read declines below.
+        if self.main.full {
+            return Ok(());
+        }
         push_expr(&mut self.main, &mut self.side, &mut self.lits, 0, 0, 0, &[], None, x);
         Ok(())
     }
