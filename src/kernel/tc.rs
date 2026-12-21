@@ -1146,6 +1146,8 @@ struct CanonCache {
 }
 
 impl CanonCache {
+    const SPAN: usize = 1 << 16;
+
     #[inline]
     fn packed(env: u32, ls: u32) -> (usize, u32) {
         // EMPTY goes in the first group. All environment ids remain
@@ -1171,7 +1173,18 @@ impl CanonCache {
         if group >= self.groups.len() {
             self.groups.resize_with(group + 1, Default::default);
         }
-        self.groups[group].insert((t, key), v);
+        let added = self.groups[group].insert((t, key), v).is_none();
+        // Consecutive ranges often see the same applications repeated
+        // under fresh environments. Use the previous count once this
+        // group has a quarter as many keys as there are ids in a range.
+        // Group zero also holds EMPTY. Ignore it and cap the estimate
+        // at one key per id, even if a single environment had many.
+        if added && group > 1 && self.groups[group].len() == Self::SPAN / 4 {
+            let target = self.groups[group - 1].len().min(Self::SPAN);
+            if target > Self::SPAN / 2 {
+                self.groups[group].reserve(target - Self::SPAN / 4);
+            }
+        }
     }
 
     fn clear(&mut self) {
@@ -1186,6 +1199,42 @@ impl CanonCache {
     fn len(&self) -> usize {
         self.wide.len() + self.groups.iter().map(|m| m.len()).sum::<usize>()
     }
+}
+
+#[test]
+fn canonical_cache_reserves_only_for_populated_neighbors() {
+    let mut cache = CanonCache::default();
+    let span = CanonCache::SPAN as u32;
+    let env = |g: u32| g * span - 1;
+    let sample = span / 4;
+    for t in 0..span {
+        cache.insert(t, EMPTY, 0, t);
+    }
+    for t in 0..sample {
+        cache.insert(t, env(1), 1, t);
+        cache.insert(t, env(3), 1, t);
+    }
+    // Neither EMPTY nor a gap should induce a reservation.
+    let normal = cache.groups[3].capacity();
+    assert_eq!(cache.groups[1].capacity(), normal);
+    assert_eq!(cache.groups[2].capacity(), 0);
+    for t in sample..span {
+        cache.insert(t, env(1), 1, t);
+    }
+    for t in 0..sample - 1 {
+        cache.insert(t, env(2), 1, t + 1);
+    }
+    assert!(cache.groups[2].capacity() <= normal);
+    cache.insert(sample - 1, env(2), 1, sample);
+    assert!(cache.groups[2].capacity() >= span as usize);
+    for t in 0..sample {
+        assert_eq!(cache.get(t, env(1), 1), Some(t));
+        assert_eq!(cache.get(t, env(2), 1), Some(t + 1));
+        assert_eq!(cache.get(t, env(3), 1), Some(t));
+    }
+    cache.clear();
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.get(0, env(2), 1), None);
 }
 
 #[test]
