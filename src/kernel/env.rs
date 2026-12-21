@@ -2051,9 +2051,13 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             let var = |t: u32, i: u32| n[t as usize].kind == BVAR && n[t as usize].a == i;
             // `List.{u} α`, α the variable `i`
             let list_of = |t: u32, i: u32| {
-                let (x, f) = (n[t as usize], n[n[t as usize].a as usize]);
-                x.kind == APP
-                    && f.kind == CONST
+                let x = n[t as usize];
+                if x.kind != APP {
+                    return false;
+                }
+                // the head is read only once `t` is known to be an application
+                let f = n[x.a as usize];
+                f.kind == CONST
                     && f.b != 0
                     && side.lvls[f.b as usize] == 1
                     && side.lvls[f.b as usize + 1] == p
@@ -2073,8 +2077,13 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             if !cons {
                 return list_of(t.b, 0);
             }
-            let (head, tail) = (n[t.b as usize], n[n[t.b as usize].b as usize]);
-            is_pi(head.kind) && var(head.a, 0) && is_pi(tail.kind) && list_of(tail.a, 1) && list_of(tail.b, 2)
+            // each child is read only once its parent is known to be a Pi
+            let head = n[t.b as usize];
+            if !is_pi(head.kind) || !var(head.a, 0) {
+                return false;
+            }
+            let tail = n[head.b as usize];
+            is_pi(tail.kind) && list_of(tail.a, 1) && list_of(tail.b, 2)
         })
     };
     known.string_expand_ok = known.string_ok
