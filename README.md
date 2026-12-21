@@ -255,7 +255,7 @@ differential fuzzer against the reference kernel, which has not found it
 accepting anything the reference kernel rejects. A file with its own
 prelude can still make the two differ on Nat arithmetic (below).
 
-**Nat arithmetic: seven operations checked, seven trusted.** The 14 Nat
+**Nat arithmetic: ten operations checked, four trusted.** The 14 Nat
 operations (`Nat.add`, `sub`, `mul`, `div`, `mod`, `gcd`, `beq`, `ble`,
 `land`, `lor`, `xor`, `shiftLeft`, `shiftRight`, `pow`) are computed
 natively on literals, recognized by name, when the constant is a safe
@@ -267,35 +267,44 @@ constant of one of these names is an ordinary constant. The body of such a
 definition, and everything it uses, is type-checked like any other.
 
 - **Checked against the definition:** `add`, `sub`, `mul`, `pow`, `beq`,
-  `ble` and `shiftLeft`. When the declaration of one of them is checked,
-  its body must also satisfy the operation's defining equations over free
-  variables, by Gruszka's own definitional equality and without the native
-  arithmetic for that operation (Lean4Lean checks the same equations):
-  `add x 0 = x` and `add x (succ y) = succ (add x y)`; `sub` through
-  `Nat.pred`, whose two equations are checked with it; `mul` through `add`;
-  `pow` and `shiftLeft` through `mul`; `beq` and `ble` on the four
-  constructor cases. An operation an equation names must be declared
-  before as the built-in one (`Nat.pred`: as a safe definition of type
-  `Nat → Nat`). A definition that fails is rejected at its own
-  declaration: `rejected: Nat.mul: the kernel computes Nat.mul natively
-  and its definition does not agree: ...`. So for these seven a file
-  whose own definitions disagree with the native arithmetic no longer
-  checks. This is stricter than Lean's kernel, which checks no definition
-  against its arithmetic: a prelude that defines one of them correctly
-  but in another way (recursion on the first argument, say, or `mul`
-  before `add`) is rejected here and accepted there.
-- **Still trusted:** `div`, `mod`, `gcd`, `land`, `lor`, `xor` and
-  `shiftRight`. Their definitions recurse on fuel or by well-founded
-  recursion and through decidable conditions, and satisfy no such equation
-  by reduction alone; checking them means recognizing the shape of Lean's
-  own definitions, which is not done yet. That each computes what the
-  native arithmetic computes is trusted, not checked: a file whose own
-  definition of one of these seven disagrees with it can prove `False`
-  without any axiom.
+  `ble`, `shiftLeft`, `div`, `mod` and `shiftRight`. When the declaration
+  of one of them is checked, its body must also agree with the native
+  arithmetic, by Gruszka's own definitional equality over free variables
+  and without the native arithmetic for that operation (Lean4Lean checks
+  the same equations). For eight of them that is the operation's defining
+  equations: `add x 0 = x` and `add x (succ y) = succ (add x y)`; `sub`
+  through `Nat.pred`, whose two equations are checked with it; `mul`
+  through `add`; `pow` and `shiftLeft` through `mul`; `shiftRight`
+  through `div`; `beq` and `ble` on the four constructor cases. `div` and
+  `mod`, which Lean defines by recursion on fuel, are checked in two
+  steps: what `div x y` and `mod (succ x) y` come to when `Nat.ble 1 y`
+  (and `Nat.ble y (succ x)`) is `true` and when it is `false`, which must
+  be a call of the helper `Nat.div.go` (`Nat.modCore.go`) or the value
+  for a zero or larger divisor; and one step of the helper on `succ
+  fuel`, by whether `Nat.ble y x`. An operation or helper that is named
+  there must be declared before (an operation: as the built-in one;
+  `Nat.pred`: as a safe definition of type `Nat → Nat`). A definition
+  that fails is rejected at its own declaration: `rejected: Nat.mul: the
+  kernel computes Nat.mul natively and its definition does not agree:
+  ...`. So for these ten a file whose own definitions disagree with the
+  native arithmetic no longer checks. This is stricter than Lean's
+  kernel, which checks no definition against its arithmetic: a prelude
+  that defines one of them correctly but in another way (`add` by
+  recursion on its first argument, `mul` before `add`, `div` by
+  well-founded recursion or through a helper of another name, a
+  conditional that does not come down to `Nat.ble`) is rejected here and
+  accepted there. The definitions of Lean 4.34 and 4.36 pass.
+- **Still trusted:** `gcd`, `land`, `lor` and `xor`. Lean defines them by
+  well-founded recursion (`land`, `lor` and `xor` through `Nat.bitwise`),
+  which satisfies no equation by reduction alone; checking them means
+  recognizing the shape of Lean's own definitions, which is not done
+  yet. That each computes what the native arithmetic computes is trusted,
+  not checked: a file whose own definition of one of these four disagrees
+  with it can prove `False` without any axiom.
 
 A subset check (`--only`) admits an operation declared before the last
 target as the file states it, like every other definition there: its
-equations are checked only when it is a target. With Kompot the
+definition is checked only when it is a target. With Kompot the
 declaration of a checked operation is never carried: it is checked again
 in every run.
 

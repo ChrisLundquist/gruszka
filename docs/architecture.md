@@ -1409,21 +1409,30 @@ full check rejects.
   at load (`op_own`), with `Nat` the built-in inductive (`nat_ok`) and,
   for `beq` and `ble`, `Bool` the built-in one (`bool_ok`: `Bool : Type`,
   safe, `Bool.false` then `Bool.true`, no fields). Its body is checked
-  like any definition's. For `add`, `sub`, `mul`, `pow`, `beq`, `ble` and
-  `shiftLeft` the body must also satisfy the operation's defining
-  equations over free variables (`tc/natdef.rs`, called after the value's
-  check at the operation's own declaration): the equations apply the
+  like any definition's. For `add`, `sub`, `mul`, `pow`, `beq`, `ble`,
+  `shiftLeft`, `shiftRight`, `div` and `mod` the body must also agree
+  with the native arithmetic (`tc/natdef.rs`, called after the value's
+  check at the operation's own declaration). Eight of them by their
+  defining equations over free variables: the equations apply the
   evaluated body, never the constant, which is not visible in its own
   declaration, so no rule keyed on the operation's row can answer for it;
-  an operation an equation names (`add`, `mul`) must be the built-in one
-  declared before, and `Nat.pred` a safe definition of type `Nat → Nat`
-  whose two equations are checked with `sub`'s. A failure rejects the
-  declaration (`natdef::fail`, the one place that chooses the verdict).
-  For `div`, `mod`, `gcd`, `land`, `lor`, `xor` and `shiftRight` the
-  agreement with the native arithmetic is trusted (README, Nat
-  arithmetic). The declaration of a checked operation is marked recheck
-  for Kompot (`Tracer::recheck`): its equations name constants its own
-  records need not name, which the static key does not cover, so it is
+  an operation an equation names (`add`, `mul`, `div`) must be the
+  built-in one declared before, and `Nat.pred` a safe definition of type
+  `Nat → Nat` whose two equations are checked with `sub`'s. `div` and
+  `mod` recurse on fuel through `Nat.div.go` and `Nat.modCore.go`, so
+  they are checked by cases: the body is reduced until it is stuck on a
+  recursor whose major premise is (or is stuck on) a Bool equal to the
+  `Nat.ble` the case is about, that premise is replaced by `Bool.true`
+  and by `Bool.false`, and each side must come to the helper's call or
+  to the value the arithmetic has there; the helper's step on `succ
+  fuel` is checked the same way (`nd_walk`, `nd_split`; the argument
+  that this determines the function is in the module's header). A
+  failure rejects the declaration (`natdef::fail`, the one place that
+  chooses the verdict). For `gcd`, `land`, `lor` and `xor` the agreement
+  with the native arithmetic is trusted (README, Nat arithmetic). The
+  declaration of a checked operation is marked recheck for Kompot
+  (`Tracer::recheck`): its check names constants its own records need
+  not name, which the static key does not cover, so it is
   never carried. Kompot reads the sigs the
   decision rests on (`Env::nat_op`): the operation's own; Nat's and, for
   `beq` and `ble`, Bool's only when the operation's own sig would make it
