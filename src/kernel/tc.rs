@@ -7867,7 +7867,7 @@ impl Worker {
                                     let av = self.thunk(a, env, ls)?;
                                     if check && self.check_lambda_arg(a) {
                                         let dom = self.bind_dom(w)?;
-                                        self.check_against(a, env, ls, dom)?;
+                                        self.check_against(a, env, ls, dom, "application type mismatch")?;
                                     } else if check {
                                         let at = self.infer(a, env, ls, true)?;
                                         let dom = self.bind_dom(w)?;
@@ -7883,7 +7883,7 @@ impl Worker {
                     };
                     if check && self.check_lambda_arg(a) {
                         let dom = self.thunk(self.ta(pt), pe, pls)?;
-                        self.check_against(a, env, ls, dom)?;
+                        self.check_against(a, env, ls, dom, "application type mismatch")?;
                     } else if check {
                         let at = self.infer(a, env, ls, true)?;
                         let d = self.ta(pt);
@@ -11812,7 +11812,7 @@ impl Worker {
     /// the usual checked cache, so a shared binder chain is not walked
     /// afresh at each application site.
     #[inline(never)]
-    fn check_against(&mut self, t: u32, e: u32, ls: u32, tv: V) -> R<()> {
+    fn check_against(&mut self, t: u32, e: u32, ls: u32, tv: V, mismatch: &'static str) -> R<()> {
         self.tick()?;
         if is_lam(self.tk(t)) && !self.deep_zone {
             let w = if self.is_pi_val(tv) { tv } else { self.whnf(tv)? };
@@ -11844,7 +11844,7 @@ impl Worker {
         }
         let vt = self.infer(t, e, ls, true)?;
         if !self.defeq(vt, tv)? {
-            return reject("value's type does not match the expected type");
+            return reject(mismatch);
         }
         Ok(())
     }
@@ -11869,7 +11869,7 @@ impl Worker {
                 ty = self.tb(ty);
             }
             let tv = self.eval(ty, e, 0)?;
-            self.check_against(t, e, 0, tv)
+            self.check_against(t, e, 0, tv, "value's type does not match the declared type")
         })();
         for (i, &x) in xs.iter().enumerate().rev() {
             self.close_var(x, d0 + i as u32);
@@ -11886,7 +11886,7 @@ impl Worker {
                 return self.check_decl_binders(val, ty);
             }
             let tv = self.eval(ty, EMPTY, 0)?;
-            return self.check_against(val, EMPTY, 0, tv);
+            return self.check_against(val, EMPTY, 0, tv, "value's type does not match the declared type");
         }
         let vt = self.infer(val, EMPTY, 0, true)?;
         let tv = self.eval(ty, EMPTY, 0)?;
