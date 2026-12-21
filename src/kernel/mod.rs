@@ -1543,6 +1543,9 @@ pub fn run() {
             }
         }
     }
+    if std::env::var_os("SK_SESS_STATS").is_some() {
+        tc::sess_stats(&env.decl_back);
+    }
     let msgs = msgs.into_inner().unwrap();
     for d in 0..nd {
         match status[d].load(Ordering::Relaxed) {

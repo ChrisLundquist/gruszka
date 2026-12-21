@@ -2473,6 +2473,22 @@ impl Worker {
             || lvl_big
             || self.sess_bytes() > self.sess_cap;
         if end {
+            let why = if d == u32::MAX {
+                0
+            } else if self.sess_end {
+                1
+            } else if self.sess_last != u32::MAX && d <= self.sess_last {
+                2
+            } else if self.sess_decls != 0 && self.sess_len >= self.sess_decls {
+                3
+            } else if lvl_big {
+                4
+            } else {
+                5
+            };
+            SESS_ENDS[why].fetch_add(1, Ordering::Relaxed);
+            SESS_DECLS[why].fetch_add(self.sess_len as u64, Ordering::Relaxed);
+            SESS_BYTES[why].fetch_add(self.sess_bytes() as u64, Ordering::Relaxed);
             self.new_session(d);
             self.sess_end = false;
         }
@@ -12523,5 +12539,28 @@ mod nat_tests {
                 assert_eq!(nat_mul(&y, &x), want, "digits {ns}, trial {trial}");
             }
         }
+    }
+}
+
+
+/// SK_SESS_STATS: why sessions ended, and how large they were. Six
+/// relaxed additions per session.
+static SESS_ENDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static SESS_DECLS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static SESS_BYTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub fn sess_stats(decl_back: &[bool]) {
+    let back = decl_back.iter().filter(|&&b| b).count();
+    eprintln!("SESS declarations a session may step back to: {back} of {}", decl_back.len());
+    let names = ["worker reset", "flagged", "step backward", "SK_SESSION_DECLS", "level tables", "session full"];
+    for (i, n) in names.iter().enumerate() {
+        let c = SESS_ENDS[i].load(Ordering::Relaxed);
+        let d = SESS_DECLS[i].load(Ordering::Relaxed);
+        let b = SESS_BYTES[i].load(Ordering::Relaxed);
+        eprintln!(
+            "SESS {n}: {c} sessions, {d} declarations, mean {:.1} declarations, mean {:.2} MiB",
+            d as f64 / c.max(1) as f64,
+            b as f64 / c.max(1) as f64 / 1048576.0
+        );
     }
 }
