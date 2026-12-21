@@ -7885,7 +7885,10 @@ impl Worker {
                                         return reject("function expected");
                                     }
                                     let av = self.thunk(a, env, ls)?;
-                                    if check {
+                                    if check && self.check_lambda_arg(a) {
+                                        let dom = self.bind_dom(w)?;
+                                        self.check_against(a, env, ls, dom, "application type mismatch")?;
+                                    } else if check {
                                         let at = self.infer(a, env, ls, true)?;
                                         let dom = self.bind_dom(w)?;
                                         if !self.defeq(at, dom)? {
@@ -7898,7 +7901,10 @@ impl Worker {
                             }
                         }
                     };
-                    if check {
+                    if check && self.check_lambda_arg(a) {
+                        let dom = self.thunk(self.ta(pt), pe, pls)?;
+                        self.check_against(a, env, ls, dom, "application type mismatch")?;
+                    } else if check {
                         let at = self.infer(a, env, ls, true)?;
                         let d = self.ta(pt);
                         if !(self.p1_active && self.tk(d) == APP && self.domain_neutral(at, d, pe, pls)) {
@@ -11962,9 +11968,98 @@ impl Worker {
         }
     }
 
+    /// Wide lambdas can be reused by name in checked inference. Opening
+    /// the binder first puts its fresh variable in the body's cache key
+    /// and can duplicate the work of checking the whole lambda. Past 63
+    /// variables, the lambda's or its body's, the body has no used-entries
+    /// key (a 64-bit mask): each fresh variable would make it a new term
+    /// to the caches (rh-heq: one proof with lambdas at range 63 whose
+    /// bodies reach 64 made 53% more values, +15% peak memory).
+    #[inline(always)]
+    fn check_lambda_arg(&mut self, t: u32) -> bool {
+        let n = self.node(t);
+        is_lam(n.kind) && !self.deep_zone && n.rng <= 63 && self.trng(n.b) <= 63
+    }
+
+    /// Open one binder against its expected type. Infer the body through
+    /// the usual checked cache, so a shared binder chain is not walked
+    /// afresh at each application site.
+    #[inline(never)]
+    fn check_against(&mut self, t: u32, e: u32, ls: u32, tv: V, mismatch: &'static str) -> R<()> {
+        self.tick()?;
+        if is_lam(self.tk(t)) && !self.deep_zone {
+            let w = if self.is_pi_val(tv) { tv } else { self.whnf(tv)? };
+            if self.is_pi_val(w) {
+                // Even a domain that reduces to the right value could
+                // hide an ill-typed argument or an undeclared level.
+                let d = self.ta(t);
+                let s = self.infer(d, e, ls, true)?;
+                self.sort_of(s, "binder domain")?;
+                let dv = self.thunk(d, e, ls)?;
+                let expected = self.bind_dom(w)?;
+                if dv != expected && !self.defeq(dv, expected)? {
+                    return reject("lambda domain mismatch");
+                }
+                let d0 = self.vdepth;
+                let x = self.open_var(dv)?;
+                let r = (|| {
+                    let e = self.push_env(x, e);
+                    let expected = self.bind_body(w, x)?;
+                    let got = self.infer(self.tb(t), e, ls, true)?;
+                    if !self.defeq(got, expected)? {
+                        return reject("lambda body mismatch");
+                    }
+                    Ok(())
+                })();
+                self.close_var(x, d0);
+                return r;
+            }
+        }
+        let vt = self.infer(t, e, ls, true)?;
+        if !self.defeq(vt, tv)? {
+            return reject(mismatch);
+        }
+        Ok(())
+    }
+
+    /// The declared type was checked just before the value. While their
+    /// domains are the very same terms under the same binders and level
+    /// substitution, open each domain once for both sides. This argument
+    /// does not apply to a lambda passed to a function: its expected Pi
+    /// may have a different environment even for the same domain term.
+    fn check_decl_binders(&mut self, mut t: u32, mut ty: u32) -> R<()> {
+        let d0 = self.vdepth;
+        let mut xs = ArgVec::new();
+        let mut e = EMPTY;
+        let r = (|| {
+            while is_lam(self.tk(t)) && is_pi(self.tk(ty)) && self.ta(t) == self.ta(ty) {
+                self.tick()?;
+                let dom = self.thunk(self.ta(t), e, 0)?;
+                let x = self.open_var(dom)?;
+                xs.push(x);
+                e = self.push_env(x, e);
+                t = self.tb(t);
+                ty = self.tb(ty);
+            }
+            let tv = self.eval(ty, e, 0)?;
+            self.check_against(t, e, 0, tv, "value's type does not match the declared type")
+        })();
+        for (i, &x) in xs.iter().enumerate().rev() {
+            self.close_var(x, d0 + i as u32);
+        }
+        r
+    }
+
     pub fn check_value(&mut self, val: u32, ty: u32) -> R<()> {
         if self.trng(val) != 0 {
             return reject("value has loose bound variables");
+        }
+        if is_lam(self.tk(val)) {
+            if self.safety == 0 && self.self_vis == 0 && is_pi(self.tk(ty)) && self.ta(val) == self.ta(ty) {
+                return self.check_decl_binders(val, ty);
+            }
+            let tv = self.eval(ty, EMPTY, 0)?;
+            return self.check_against(val, EMPTY, 0, tv, "value's type does not match the declared type");
         }
         let vt = self.infer(val, EMPTY, 0, true)?;
         let tv = self.eval(ty, EMPTY, 0)?;
