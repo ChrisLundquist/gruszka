@@ -1348,6 +1348,11 @@ pub struct Env<'f> {
     held_by: FxHashMap<u32, u32>,
     /// canonical ids of BUILTINS (NONE: not a name of the file)
     pub builtin_canon: Vec<u32>,
+    /// Per declaration: how many MAIN expressions precede its record.
+    pub decl_exprs: Vec<u32>,
+    /// Per declaration: a session that has already checked later
+    /// declarations may check this one (`back_scope`).
+    pub decl_back: Vec<bool>,
 }
 
 impl<'f> Env<'f> {
@@ -1452,6 +1457,8 @@ struct Loader {
     file_lvls: Vec<Level>,
     consts: Vec<ConstInfo>,
     decl_rows: Vec<(u32, u32)>,
+    /// `main.len` when each declaration's record arrived
+    decl_exprs: Vec<u32>,
     decl_dup: Vec<bool>,
     blocks: Vec<BlockRef>,
 }
@@ -1481,6 +1488,7 @@ impl<'a> Visit<'a> for Loader {
     fn decl(&mut self, index: u32, _offset: u64, d: &Decl<'a>) -> Result<(), ()> {
         debug_assert_eq!(index as usize, self.decl_rows.len());
         let first = self.consts.len() as u32;
+        self.decl_exprs.push(self.main.len as u32);
         let mut push = |name: u32, lp: Box<[u32]>, ty: u32, group: u8, kind: CKind| {
             self.consts.push(ConstInfo { name, lparams: lp, ty, decl: index, group, kind });
         };
@@ -1715,6 +1723,7 @@ fn load_into<'f>(
         file_lvls: Vec::with_capacity(cap(nl)),
         consts: Vec::new(),
         decl_rows: Vec::new(),
+        decl_exprs: Vec::new(),
         decl_dup: Vec::new(),
         blocks: Vec::new(),
     };
@@ -2155,6 +2164,7 @@ fn load_into<'f>(
         }
     }
     let builtin_canon: Vec<u32> = BUILTINS.iter().map(|p| find(p)).collect();
+    let decl_back = back_scope(&main, &side, &ld.consts, &row_of_name, &row_of_canon, &builtin_canon, &ld.decl_rows, &ld.decl_exprs);
     // the reader's list of proof blocks is `ld.blocks` again (decode_block
     // takes the block it decodes): one copy kept (Mathlib 24 MiB)
     st.blocks = Vec::new();
@@ -2181,5 +2191,99 @@ fn load_into<'f>(
         rec_rules_held,
         held_by,
         builtin_canon,
+        decl_exprs: ld.decl_exprs,
+        decl_back,
     })
+}
+
+/// Which declarations a session may check after it has checked later
+/// ones. A session's tables hold facts found while later constants were
+/// visible. Such a fact is about terms, and it holds wherever every
+/// constant those terms can reach is declared. So the earlier declaration
+/// must be unable to reach a constant that is not declared before it,
+/// and the names the kernel looks up on its own must resolve the same
+/// way at both declarations.
+///
+/// A declaration qualifies when:
+/// - it is a safe axiom, definition, opaque constant or theorem (the
+///   others see their own rows, or run in the scratch arena);
+/// - every built-in name the file declares is declared before it, so a
+///   lookup by name finds the same rows as at any later declaration;
+/// - its type, and its value when MAIN holds it, were defined before its
+///   record, and no MAIN expression defined for it names the declaration
+///   itself. With the file-wide condition below, every constant they
+///   reach was declared before the expression naming it was defined.
+///
+/// File-wide: no MAIN expression names a constant that is declared after
+/// the expression, or not at all. One such expression and no declaration
+/// qualifies: the checks then meet it exactly as before.
+///
+/// A theorem's proof block is not read here. The worker holds it to the
+/// same rule when it decodes the block (`Worker::back_block_ok`).
+#[allow(clippy::too_many_arguments)]
+fn back_scope(
+    main: &Cols,
+    side: &Side,
+    consts: &[ConstInfo],
+    row_of_name: &[u32],
+    row_of_canon: &[u32],
+    builtin_canon: &[u32],
+    decl_rows: &[(u32, u32)],
+    decl_exprs: &[u32],
+) -> Vec<bool> {
+    let nd = decl_rows.len();
+    let decl_of = |name: u32| match row_of_name.get(name as usize) {
+        Some(&r) if r != NONE => consts[r as usize].decl,
+        _ => NONE,
+    };
+    let mut names_self = vec![false; nd];
+    // the declaration whose record follows the expression
+    let mut born = 0usize;
+    for (t, n) in main.n().iter().enumerate() {
+        let name = match n.kind {
+            CONST => n.a,
+            PROJ => match side.projs.get((n.u & !U_SIDE) as usize) {
+                Some(&name) => name,
+                None => return vec![false; nd],
+            },
+            _ => continue,
+        };
+        while born < nd && decl_exprs[born] as usize <= t {
+            born += 1;
+        }
+        let d = decl_of(name) as usize;
+        if d > born {
+            return vec![false; nd];
+        }
+        if d == born && born < nd {
+            names_self[born] = true;
+        }
+    }
+    let mut horizon = None;
+    for &c in builtin_canon {
+        let r = if c == NONE { NONE } else { row_of_canon.get(c as usize).copied().unwrap_or(NONE) };
+        if r != NONE {
+            horizon = horizon.max(Some(consts[r as usize].decl));
+        }
+    }
+    (0..nd)
+        .map(|d| {
+            let (first, n) = decl_rows[d];
+            if n != 1 || names_self[d] || horizon.is_some_and(|h| d as u32 <= h) {
+                return false;
+            }
+            let c = &consts[first as usize];
+            let value = match c.kind {
+                CKind::Axiom { unsafe_: false } => None,
+                CKind::Defn { value, safety: 0, .. } => Some(value.peek()),
+                CKind::Opaque { value, unsafe_: false, .. } => Some(value.peek()),
+                CKind::Thm { value, .. } => match value.peek() {
+                    ThmVal::Main(v) => Some(v),
+                    ThmVal::Block(_) => None,
+                },
+                _ => return false,
+            };
+            c.ty < decl_exprs[d] && value.is_none_or(|v| v < decl_exprs[d])
+        })
+        .collect()
 }
