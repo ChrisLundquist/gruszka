@@ -12408,13 +12408,38 @@ struct Args {
 /// workers: one worker given the whole M2 cluster (32 MiB) lost 3-6% at
 /// w1, and the L3 share of a Zen5 worker (8-32 MiB) is where 8 MiB lost.
 const SESSION_L2: usize = 2;
+/// And never under this. A core with a small L2, or one whose L2 two
+/// hardware threads share, gets a fraction of a MiB from the rule above
+/// (Skylake and Broadwell: 256 KiB per core over two threads, so 256 KiB),
+/// and a session that small ends every few declarations: what it learned
+/// is thrown away before the next declaration of its kind can use it.
+/// 2 MiB is what the rule gives a Zen5 core, where it was measured against
+/// 8 MiB. Every Apple P core already gets more.
+const SESSION_MIN: usize = 2 << 20;
+/// The session's room on a machine whose L2 of `l2` bytes is shared by
+/// `per` logical cores.
+fn session_room(l2: u64, per: u64) -> usize {
+    (SESSION_L2 * (l2 / per.max(1)) as usize).max(SESSION_MIN)
+}
+
+#[test]
+fn session_room_has_a_floor() {
+    // M2 Max: 16 MiB over 4 P cores; Zen5: 1 MiB to a core
+    assert_eq!(session_room(16 << 20, 4), 8 << 20);
+    assert_eq!(session_room(1 << 20, 1), 2 << 20);
+    // 256 KiB over two hardware threads, and the same core with one
+    assert_eq!(session_room(256 << 10, 2), 2 << 20);
+    assert_eq!(session_room(256 << 10, 1), 2 << 20);
+    // no L2 reported as shared by nobody
+    assert_eq!(session_room(4 << 20, 0), 8 << 20);
+}
 #[cfg(feature = "cnt")]
 fn sh_persist() -> bool {
     static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("SK_SHP").is_ok())
 }
-/// The session's room: SESSION_L2 times the L2 of one core, or
-/// SK_SESSION_MIB (feature `knobs`)
+/// The session's room: SESSION_L2 times the L2 of one core and at least
+/// SESSION_MIN, or SK_SESSION_MIB (feature `knobs`)
 fn session_bytes() -> usize {
     if KNOBS {
         static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -12423,7 +12448,7 @@ fn session_bytes() -> usize {
         }
     }
     let (l2, per, _) = l2_info();
-    SESSION_L2 * (l2 / per.max(1)) as usize
+    session_room(l2, per)
 }
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
 /// many variables, found within this many nodes
