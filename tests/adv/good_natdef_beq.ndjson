@@ -95,9 +95,9 @@
 {"app": {"fn": 60, "arg": 61}, "ie": 62}
 {"app": {"fn": 62, "arg": 56}, "ie": 63}
 {"const": {"name": 19, "us": []}, "ie": 64}
-{"in": 25, "str": {"pre": 0, "str": "ih73"}}
+{"in": 25, "str": {"pre": 0, "str": "ih1"}}
 {"lam": {"name": 25, "type": 52, "body": 64, "binderInfo": "default"}, "ie": 65}
-{"in": 26, "str": {"pre": 0, "str": "n73"}}
+{"in": 26, "str": {"pre": 0, "str": "n1"}}
 {"lam": {"name": 26, "type": 0, "body": 65, "binderInfo": "default"}, "ie": 66}
 {"app": {"fn": 63, "arg": 66}, "ie": 67}
 {"app": {"fn": 67, "arg": 4}, "ie": 68}
@@ -105,91 +105,83 @@
 {"def": {"name": 24, "levelParams": [], "type": 59, "value": 69, "hints": {"regular": 1}, "safety": "safe", "all": [24]}}
 {"in": 27, "str": {"pre": 0, "str": "NonZero"}}
 {"app": {"fn": 62, "arg": 64}, "ie": 70}
-{"in": 28, "str": {"pre": 0, "str": "ih74"}}
-{"lam": {"name": 28, "type": 52, "body": 56, "binderInfo": "default"}, "ie": 71}
-{"in": 29, "str": {"pre": 0, "str": "n74"}}
-{"lam": {"name": 29, "type": 0, "body": 71, "binderInfo": "default"}, "ie": 72}
+{"lam": {"name": 25, "type": 52, "body": 56, "binderInfo": "default"}, "ie": 71}
+{"lam": {"name": 26, "type": 0, "body": 71, "binderInfo": "default"}, "ie": 72}
 {"app": {"fn": 70, "arg": 72}, "ie": 73}
 {"app": {"fn": 73, "arg": 4}, "ie": 74}
 {"lam": {"name": 9, "type": 0, "body": 74, "binderInfo": "default"}, "ie": 75}
 {"def": {"name": 27, "levelParams": [], "type": 59, "value": 75, "hints": {"regular": 1}, "safety": "safe", "all": [27]}}
-{"in": 30, "str": {"pre": 0, "str": "IsOne"}}
+{"in": 28, "str": {"pre": 0, "str": "IsOne"}}
 {"const": {"name": 24, "us": []}, "ie": 76}
 {"app": {"fn": 76, "arg": 11}, "ie": 77}
-{"in": 31, "str": {"pre": 0, "str": "ih75"}}
-{"lam": {"name": 31, "type": 52, "body": 77, "binderInfo": "default"}, "ie": 78}
-{"in": 32, "str": {"pre": 0, "str": "n75"}}
-{"lam": {"name": 32, "type": 0, "body": 78, "binderInfo": "default"}, "ie": 79}
+{"lam": {"name": 25, "type": 52, "body": 77, "binderInfo": "default"}, "ie": 78}
+{"lam": {"name": 26, "type": 0, "body": 78, "binderInfo": "default"}, "ie": 79}
 {"app": {"fn": 70, "arg": 79}, "ie": 80}
 {"app": {"fn": 80, "arg": 4}, "ie": 81}
 {"lam": {"name": 9, "type": 0, "body": 81, "binderInfo": "default"}, "ie": 82}
-{"def": {"name": 30, "levelParams": [], "type": 59, "value": 82, "hints": {"regular": 1}, "safety": "safe", "all": [30]}}
-{"in": 33, "str": {"pre": 0, "str": "IsTrue"}}
-{"in": 34, "str": {"pre": 0, "str": "b"}}
-{"forallE": {"name": 34, "type": 36, "body": 52, "binderInfo": "default"}, "ie": 83}
+{"def": {"name": 28, "levelParams": [], "type": 59, "value": 82, "hints": {"regular": 1}, "safety": "safe", "all": [28]}}
+{"in": 29, "str": {"pre": 0, "str": "IsTrue"}}
+{"in": 30, "str": {"pre": 0, "str": "b"}}
+{"forallE": {"name": 30, "type": 36, "body": 52, "binderInfo": "default"}, "ie": 83}
 {"const": {"name": 14, "us": [2]}, "ie": 84}
 {"lam": {"name": 7, "type": 36, "body": 52, "binderInfo": "default"}, "ie": 85}
 {"app": {"fn": 84, "arg": 85}, "ie": 86}
 {"app": {"fn": 86, "arg": 64}, "ie": 87}
 {"app": {"fn": 87, "arg": 56}, "ie": 88}
 {"app": {"fn": 88, "arg": 4}, "ie": 89}
-{"lam": {"name": 34, "type": 36, "body": 89, "binderInfo": "default"}, "ie": 90}
-{"def": {"name": 33, "levelParams": [], "type": 83, "value": 90, "hints": {"regular": 1}, "safety": "safe", "all": [33]}}
-{"in": 35, "str": {"pre": 0, "str": "IsFalse"}}
+{"lam": {"name": 30, "type": 36, "body": 89, "binderInfo": "default"}, "ie": 90}
+{"def": {"name": 29, "levelParams": [], "type": 83, "value": 90, "hints": {"regular": 1}, "safety": "safe", "all": [29]}}
+{"in": 31, "str": {"pre": 0, "str": "IsFalse"}}
 {"app": {"fn": 86, "arg": 56}, "ie": 91}
 {"app": {"fn": 91, "arg": 64}, "ie": 92}
 {"app": {"fn": 92, "arg": 4}, "ie": 93}
-{"lam": {"name": 34, "type": 36, "body": 93, "binderInfo": "default"}, "ie": 94}
-{"def": {"name": 35, "levelParams": [], "type": 83, "value": 94, "hints": {"regular": 1}, "safety": "safe", "all": [35]}}
-{"in": 36, "str": {"pre": 1, "str": "beq"}}
-{"forallE": {"name": 34, "type": 0, "body": 36, "binderInfo": "default"}, "ie": 95}
+{"lam": {"name": 30, "type": 36, "body": 93, "binderInfo": "default"}, "ie": 94}
+{"def": {"name": 31, "levelParams": [], "type": 83, "value": 94, "hints": {"regular": 1}, "safety": "safe", "all": [31]}}
+{"in": 32, "str": {"pre": 1, "str": "beq"}}
+{"forallE": {"name": 30, "type": 0, "body": 36, "binderInfo": "default"}, "ie": 95}
 {"forallE": {"name": 5, "type": 0, "body": 95, "binderInfo": "default"}, "ie": 96}
 {"lam": {"name": 7, "type": 0, "body": 95, "binderInfo": "default"}, "ie": 97}
 {"app": {"fn": 60, "arg": 97}, "ie": 98}
 {"lam": {"name": 7, "type": 0, "body": 36, "binderInfo": "default"}, "ie": 99}
 {"app": {"fn": 60, "arg": 99}, "ie": 100}
 {"app": {"fn": 100, "arg": 40}, "ie": 101}
-{"in": 37, "str": {"pre": 0, "str": "ih7"}}
-{"lam": {"name": 37, "type": 36, "body": 38, "binderInfo": "default"}, "ie": 102}
-{"in": 38, "str": {"pre": 0, "str": "n7"}}
-{"lam": {"name": 38, "type": 0, "body": 102, "binderInfo": "default"}, "ie": 103}
+{"lam": {"name": 25, "type": 36, "body": 38, "binderInfo": "default"}, "ie": 102}
+{"lam": {"name": 26, "type": 0, "body": 102, "binderInfo": "default"}, "ie": 103}
 {"app": {"fn": 101, "arg": 103}, "ie": 104}
 {"app": {"fn": 104, "arg": 4}, "ie": 105}
-{"lam": {"name": 34, "type": 0, "body": 105, "binderInfo": "default"}, "ie": 106}
+{"lam": {"name": 30, "type": 0, "body": 105, "binderInfo": "default"}, "ie": 106}
 {"app": {"fn": 98, "arg": 106}, "ie": 107}
 {"app": {"fn": 100, "arg": 38}, "ie": 108}
 {"app": {"fn": 9, "arg": 11}, "ie": 109}
-{"in": 39, "str": {"pre": 0, "str": "ih9"}}
-{"lam": {"name": 39, "type": 36, "body": 109, "binderInfo": "default"}, "ie": 110}
-{"in": 40, "str": {"pre": 0, "str": "n9"}}
-{"lam": {"name": 40, "type": 0, "body": 110, "binderInfo": "default"}, "ie": 111}
+{"in": 33, "str": {"pre": 0, "str": "ih2"}}
+{"lam": {"name": 33, "type": 36, "body": 109, "binderInfo": "default"}, "ie": 110}
+{"in": 34, "str": {"pre": 0, "str": "n2"}}
+{"lam": {"name": 34, "type": 0, "body": 110, "binderInfo": "default"}, "ie": 111}
 {"app": {"fn": 108, "arg": 111}, "ie": 112}
 {"app": {"fn": 112, "arg": 4}, "ie": 113}
-{"lam": {"name": 34, "type": 0, "body": 113, "binderInfo": "default"}, "ie": 114}
-{"in": 41, "str": {"pre": 0, "str": "ih8"}}
-{"lam": {"name": 41, "type": 95, "body": 114, "binderInfo": "default"}, "ie": 115}
-{"in": 42, "str": {"pre": 0, "str": "n8"}}
-{"lam": {"name": 42, "type": 0, "body": 115, "binderInfo": "default"}, "ie": 116}
+{"lam": {"name": 30, "type": 0, "body": 113, "binderInfo": "default"}, "ie": 114}
+{"lam": {"name": 25, "type": 95, "body": 114, "binderInfo": "default"}, "ie": 115}
+{"lam": {"name": 26, "type": 0, "body": 115, "binderInfo": "default"}, "ie": 116}
 {"app": {"fn": 107, "arg": 116}, "ie": 117}
 {"app": {"fn": 117, "arg": 11}, "ie": 118}
 {"app": {"fn": 118, "arg": 4}, "ie": 119}
-{"in": 43, "str": {"pre": 0, "str": "y"}}
-{"lam": {"name": 43, "type": 0, "body": 119, "binderInfo": "default"}, "ie": 120}
-{"in": 44, "str": {"pre": 0, "str": "x"}}
-{"lam": {"name": 44, "type": 0, "body": 120, "binderInfo": "default"}, "ie": 121}
-{"def": {"name": 36, "levelParams": [], "type": 96, "value": 121, "hints": {"regular": 1}, "safety": "safe", "all": [36]}}
-{"in": 45, "str": {"pre": 0, "str": "native"}}
-{"const": {"name": 33, "us": []}, "ie": 122}
-{"const": {"name": 36, "us": []}, "ie": 123}
+{"in": 35, "str": {"pre": 0, "str": "y"}}
+{"lam": {"name": 35, "type": 0, "body": 119, "binderInfo": "default"}, "ie": 120}
+{"in": 36, "str": {"pre": 0, "str": "x"}}
+{"lam": {"name": 36, "type": 0, "body": 120, "binderInfo": "default"}, "ie": 121}
+{"def": {"name": 32, "levelParams": [], "type": 96, "value": 121, "hints": {"regular": 1}, "safety": "safe", "all": [32]}}
+{"in": 37, "str": {"pre": 0, "str": "native"}}
+{"const": {"name": 29, "us": []}, "ie": 122}
+{"const": {"name": 32, "us": []}, "ie": 123}
 {"natVal": "6", "ie": 124}
 {"app": {"fn": 123, "arg": 124}, "ie": 125}
 {"app": {"fn": 125, "arg": 124}, "ie": 126}
 {"app": {"fn": 122, "arg": 126}, "ie": 127}
 {"const": {"name": 23, "us": []}, "ie": 128}
-{"thm": {"name": 45, "levelParams": [], "type": 127, "value": 128, "all": [45]}}
-{"in": 46, "str": {"pre": 0, "str": "differ"}}
-{"const": {"name": 35, "us": []}, "ie": 129}
+{"thm": {"name": 37, "levelParams": [], "type": 127, "value": 128, "all": [37]}}
+{"in": 38, "str": {"pre": 0, "str": "differ"}}
+{"const": {"name": 31, "us": []}, "ie": 129}
 {"natVal": "7", "ie": 130}
 {"app": {"fn": 125, "arg": 130}, "ie": 131}
 {"app": {"fn": 129, "arg": 131}, "ie": 132}
-{"thm": {"name": 46, "levelParams": [], "type": 132, "value": 128, "all": [46]}}
+{"thm": {"name": 38, "levelParams": [], "type": 132, "value": 128, "all": [38]}}

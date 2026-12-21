@@ -1249,6 +1249,11 @@ pub struct Known {
     /// `Nat.pred` is a safe definition with no universe parameters and the
     /// type `Nat → Nat`, Nat the built-in
     pub nat_pred_ok: bool,
+    /// `Nat.div.go` and `Nat.modCore.go`, the helpers Lean's `Nat.div` and
+    /// `Nat.mod` recurse through on fuel: their definitions are checked
+    /// through them (tc/natdef.rs)
+    pub nat_div_go: u32,
+    pub nat_mod_go: u32,
     /// `Nat` is the built-in inductive (`Nat : Type`, constructors
     /// `Nat.zero : Nat` and `Nat.succ : Nat → Nat`): a Nat literal's type
     /// and the kernel's Nat rules need it (issue #5)
@@ -1915,6 +1920,8 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         nat_ops: [NONE; 14],
         nat_pred: find(&["Nat", "pred"]),
         nat_pred_ok: false,
+        nat_div_go: find(&["Nat", "div", "go"]),
+        nat_mod_go: find(&["Nat", "modCore", "go"]),
         nat_ok: false,
         string_ok: false,
         string_expand_ok: false,

@@ -36,6 +36,14 @@ fn a_definition_that_disagrees_with_the_native_arithmetic_is_rejected() {
         ("mul_before_add", "mul", "Nat.add is not declared before it as the built-in operation"),
         ("pow_forged", "pow", "pow x 0 = 1 does not hold by definition"),
         ("shiftLeft_forged", "shiftLeft", "shiftLeft x (succ y) = shiftLeft (Nat.mul 2 x) y does not hold by definition"),
+        ("shiftRight_forged", "shiftRight", "shiftRight x (succ y) = Nat.div (shiftRight x y) 2 does not hold by definition"),
+        ("div_forged", "div", "div x y does not come to a test of Nat.ble 1 y"),
+        ("div_forged_go", "div", "Nat.div.go y hy (succ fuel) x h does not come to a test of Nat.ble y x"),
+        ("div_go_no_count", "div", "Nat.div.go y hy (succ fuel) x h = succ (go y hy fuel (Nat.sub x y) _) when Nat.ble y x = true does not hold by definition"),
+        ("div_no_go", "div", "its recursion is expected through Nat.div.go, and Nat.div.go is not declared before it"),
+        ("mod_forged", "mod", "mod (succ x) y does not come to tests of Nat.ble y (succ x) and Nat.ble 1 y"),
+        ("mod_forged_go", "mod", "Nat.modCore.go y hy (succ fuel) x h does not come to a test of Nat.ble y x"),
+        ("mod_no_zero_divisor", "mod", "mod (succ x) y does not come to tests of Nat.ble y (succ x) and Nat.ble 1 y"),
         ("beq_forged", "beq", "beq 0 (succ x) = false does not hold by definition"),
         ("beq_is_ble", "beq", "beq 0 (succ x) = false does not hold by definition"),
         ("ble_forged", "ble", "ble (succ x) 0 = false does not hold by definition"),
@@ -55,7 +63,7 @@ fn a_definition_that_disagrees_with_the_native_arithmetic_is_rejected() {
 /// native arithmetic or the unfolded bodies still check.
 #[test]
 fn definitions_that_agree_are_accepted() {
-    for name in ["add", "sub", "mul", "pow", "shiftLeft", "beq", "ble", "all"] {
+    for name in ["add", "sub", "mul", "pow", "shiftLeft", "shiftRight", "div", "mod", "beq", "ble", "all"] {
         for workers in ["1", "4"] {
             let (rc, line) = check(&[&vector(&format!("good_natdef_{name}")), workers]);
             assert_eq!((rc, line.as_str()), (0, "accepted"), "{name} at {workers} workers");
@@ -76,9 +84,10 @@ fn a_checked_operation_is_never_carried() {
     let (rc, line) = check(&["--brew", &k, &sp, "1"]);
     assert_eq!((rc, line.as_str()), (0, "accepted"));
     let kk = susz::kompot::Kompot::read(&std::fs::read(&k).unwrap()).unwrap();
-    // add, sub, mul, pow, shiftLeft, beq, ble (Nat.pred is no built-in)
+    // add, sub, mul, pow, shiftLeft, shiftRight, div, mod, beq, ble
+    // (Nat.pred and the helpers of div and mod are no built-ins)
     let rechecked = kk.traces.iter().filter(|t| t.recheck).count();
-    assert_eq!(rechecked, 7);
+    assert_eq!(rechecked, 10);
     let (kc, sum) = susz::carry::carry(&s, &kk, &s, 1).unwrap();
     assert!(sum.carried > 0);
     let mut to_check = 0;
@@ -88,7 +97,7 @@ fn a_checked_operation_is_never_carried() {
         }
         to_check += (*o == susz::kompot::Outcome::ToCheck) as u64;
     }
-    assert!(to_check >= 7 && to_check + sum.carried == sum.decls);
+    assert!(to_check >= 10 && to_check + sum.carried == sum.decls);
     std::fs::write(&k2, kc.to_bytes()).unwrap();
     let (rc, line) = check(&["--drink", &k2, "--kompot-sample", "0", &sp, "1"]);
     assert_eq!(rc, 0, "{line}");

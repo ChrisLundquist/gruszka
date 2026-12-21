@@ -72,9 +72,9 @@
 {"app": {"fn": 44, "arg": 45}, "ie": 46}
 {"app": {"fn": 46, "arg": 40}, "ie": 47}
 {"const": {"name": 13, "us": []}, "ie": 48}
-{"in": 19, "str": {"pre": 0, "str": "ih43"}}
+{"in": 19, "str": {"pre": 0, "str": "ih1"}}
 {"lam": {"name": 19, "type": 36, "body": 48, "binderInfo": "default"}, "ie": 49}
-{"in": 20, "str": {"pre": 0, "str": "n43"}}
+{"in": 20, "str": {"pre": 0, "str": "n1"}}
 {"lam": {"name": 20, "type": 0, "body": 49, "binderInfo": "default"}, "ie": 50}
 {"app": {"fn": 47, "arg": 50}, "ie": 51}
 {"app": {"fn": 51, "arg": 4}, "ie": 52}
@@ -82,66 +82,60 @@
 {"def": {"name": 18, "levelParams": [], "type": 43, "value": 53, "hints": {"regular": 1}, "safety": "safe", "all": [18]}}
 {"in": 21, "str": {"pre": 0, "str": "NonZero"}}
 {"app": {"fn": 46, "arg": 48}, "ie": 54}
-{"in": 22, "str": {"pre": 0, "str": "ih44"}}
-{"lam": {"name": 22, "type": 36, "body": 40, "binderInfo": "default"}, "ie": 55}
-{"in": 23, "str": {"pre": 0, "str": "n44"}}
-{"lam": {"name": 23, "type": 0, "body": 55, "binderInfo": "default"}, "ie": 56}
+{"lam": {"name": 19, "type": 36, "body": 40, "binderInfo": "default"}, "ie": 55}
+{"lam": {"name": 20, "type": 0, "body": 55, "binderInfo": "default"}, "ie": 56}
 {"app": {"fn": 54, "arg": 56}, "ie": 57}
 {"app": {"fn": 57, "arg": 4}, "ie": 58}
 {"lam": {"name": 9, "type": 0, "body": 58, "binderInfo": "default"}, "ie": 59}
 {"def": {"name": 21, "levelParams": [], "type": 43, "value": 59, "hints": {"regular": 1}, "safety": "safe", "all": [21]}}
-{"in": 24, "str": {"pre": 0, "str": "IsOne"}}
+{"in": 22, "str": {"pre": 0, "str": "IsOne"}}
 {"const": {"name": 18, "us": []}, "ie": 60}
 {"app": {"fn": 60, "arg": 11}, "ie": 61}
-{"in": 25, "str": {"pre": 0, "str": "ih45"}}
-{"lam": {"name": 25, "type": 36, "body": 61, "binderInfo": "default"}, "ie": 62}
-{"in": 26, "str": {"pre": 0, "str": "n45"}}
-{"lam": {"name": 26, "type": 0, "body": 62, "binderInfo": "default"}, "ie": 63}
+{"lam": {"name": 19, "type": 36, "body": 61, "binderInfo": "default"}, "ie": 62}
+{"lam": {"name": 20, "type": 0, "body": 62, "binderInfo": "default"}, "ie": 63}
 {"app": {"fn": 54, "arg": 63}, "ie": 64}
 {"app": {"fn": 64, "arg": 4}, "ie": 65}
 {"lam": {"name": 9, "type": 0, "body": 65, "binderInfo": "default"}, "ie": 66}
-{"def": {"name": 24, "levelParams": [], "type": 43, "value": 66, "hints": {"regular": 1}, "safety": "safe", "all": [24]}}
-{"in": 27, "str": {"pre": 1, "str": "pred"}}
-{"in": 28, "str": {"pre": 0, "str": "x"}}
-{"lam": {"name": 28, "type": 0, "body": 4, "binderInfo": "default"}, "ie": 67}
-{"def": {"name": 27, "levelParams": [], "type": 1, "value": 67, "hints": {"regular": 1}, "safety": "safe", "all": [27]}}
-{"in": 29, "str": {"pre": 1, "str": "sub"}}
-{"in": 30, "str": {"pre": 0, "str": "b"}}
-{"forallE": {"name": 30, "type": 0, "body": 0, "binderInfo": "default"}, "ie": 68}
+{"def": {"name": 22, "levelParams": [], "type": 43, "value": 66, "hints": {"regular": 1}, "safety": "safe", "all": [22]}}
+{"in": 23, "str": {"pre": 1, "str": "pred"}}
+{"in": 24, "str": {"pre": 0, "str": "x"}}
+{"lam": {"name": 24, "type": 0, "body": 4, "binderInfo": "default"}, "ie": 67}
+{"def": {"name": 23, "levelParams": [], "type": 1, "value": 67, "hints": {"regular": 1}, "safety": "safe", "all": [23]}}
+{"in": 25, "str": {"pre": 1, "str": "sub"}}
+{"in": 26, "str": {"pre": 0, "str": "b"}}
+{"forallE": {"name": 26, "type": 0, "body": 0, "binderInfo": "default"}, "ie": 68}
 {"forallE": {"name": 5, "type": 0, "body": 68, "binderInfo": "default"}, "ie": 69}
 {"lam": {"name": 7, "type": 0, "body": 0, "binderInfo": "default"}, "ie": 70}
 {"app": {"fn": 44, "arg": 70}, "ie": 71}
 {"app": {"fn": 71, "arg": 11}, "ie": 72}
-{"const": {"name": 27, "us": []}, "ie": 73}
+{"const": {"name": 23, "us": []}, "ie": 73}
 {"app": {"fn": 73, "arg": 4}, "ie": 74}
-{"in": 31, "str": {"pre": 0, "str": "ih3"}}
-{"lam": {"name": 31, "type": 0, "body": 74, "binderInfo": "default"}, "ie": 75}
-{"in": 32, "str": {"pre": 0, "str": "n3"}}
-{"lam": {"name": 32, "type": 0, "body": 75, "binderInfo": "default"}, "ie": 76}
+{"lam": {"name": 19, "type": 0, "body": 74, "binderInfo": "default"}, "ie": 75}
+{"lam": {"name": 20, "type": 0, "body": 75, "binderInfo": "default"}, "ie": 76}
 {"app": {"fn": 72, "arg": 76}, "ie": 77}
 {"app": {"fn": 77, "arg": 4}, "ie": 78}
-{"in": 33, "str": {"pre": 0, "str": "y"}}
-{"lam": {"name": 33, "type": 0, "body": 78, "binderInfo": "default"}, "ie": 79}
-{"lam": {"name": 28, "type": 0, "body": 79, "binderInfo": "default"}, "ie": 80}
-{"def": {"name": 29, "levelParams": [], "type": 69, "value": 80, "hints": {"regular": 1}, "safety": "safe", "all": [29]}}
-{"in": 34, "str": {"pre": 0, "str": "lem"}}
+{"in": 27, "str": {"pre": 0, "str": "y"}}
+{"lam": {"name": 27, "type": 0, "body": 78, "binderInfo": "default"}, "ie": 79}
+{"lam": {"name": 24, "type": 0, "body": 79, "binderInfo": "default"}, "ie": 80}
+{"def": {"name": 25, "levelParams": [], "type": 69, "value": 80, "hints": {"regular": 1}, "safety": "safe", "all": [25]}}
+{"in": 28, "str": {"pre": 0, "str": "lem"}}
 {"const": {"name": 21, "us": []}, "ie": 81}
 {"app": {"fn": 81, "arg": 4}, "ie": 82}
-{"const": {"name": 29, "us": []}, "ie": 83}
+{"const": {"name": 25, "us": []}, "ie": 83}
 {"app": {"fn": 83, "arg": 11}, "ie": 84}
 {"natVal": "1", "ie": 85}
 {"app": {"fn": 84, "arg": 85}, "ie": 86}
 {"app": {"fn": 81, "arg": 86}, "ie": 87}
 {"forallE": {"name": 16, "type": 82, "body": 87, "binderInfo": "default"}, "ie": 88}
-{"forallE": {"name": 28, "type": 0, "body": 88, "binderInfo": "default"}, "ie": 89}
+{"forallE": {"name": 24, "type": 0, "body": 88, "binderInfo": "default"}, "ie": 89}
 {"lam": {"name": 16, "type": 82, "body": 4, "binderInfo": "default"}, "ie": 90}
-{"lam": {"name": 28, "type": 0, "body": 90, "binderInfo": "default"}, "ie": 91}
-{"thm": {"name": 34, "levelParams": [], "type": 89, "value": 91, "all": [34]}}
-{"in": 35, "str": {"pre": 0, "str": "contradiction"}}
-{"const": {"name": 34, "us": []}, "ie": 92}
+{"lam": {"name": 24, "type": 0, "body": 90, "binderInfo": "default"}, "ie": 91}
+{"thm": {"name": 28, "levelParams": [], "type": 89, "value": 91, "all": [28]}}
+{"in": 29, "str": {"pre": 0, "str": "contradiction"}}
+{"const": {"name": 28, "us": []}, "ie": 92}
 {"app": {"fn": 92, "arg": 85}, "ie": 93}
 {"const": {"name": 17, "us": []}, "ie": 94}
 {"app": {"fn": 93, "arg": 94}, "ie": 95}
 {"app": {"fn": 95, "arg": 4}, "ie": 96}
 {"lam": {"name": 14, "type": 36, "body": 96, "binderInfo": "default"}, "ie": 97}
-{"thm": {"name": 35, "levelParams": [], "type": 37, "value": 97, "all": [35]}}
+{"thm": {"name": 29, "levelParams": [], "type": 37, "value": 97, "all": [29]}}

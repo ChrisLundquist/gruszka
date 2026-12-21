@@ -7,14 +7,18 @@
 # their recursors, a few propositions, the operations by `Nat.rec`, and a
 # theorem that needs the native arithmetic.
 #
-# bad_natdef_*: an operation whose body computes something else. Each file
-# ends in `contradiction : ∀ (p : Prop), p` with no axiom, which a kernel
-# that trusts the definition accepts: a lemma over a free variable holds by
+# bad_natdef_*: an operation whose body computes something else. Most end
+# in `contradiction : ∀ (p : Prop), p` with no axiom, which a kernel that
+# trusts the definition accepts: a lemma over a free variable holds by
 # unfolding the forged body, and its instance at a literal is read through
-# the native arithmetic. The file must be rejected at the operation.
+# the native arithmetic. The others break a rule of the check without an
+# inconsistency in the file. Each must be rejected at the operation.
 #
 # good_natdef_*: the operations with honest bodies, and theorems that hold
 # only by the native arithmetic or by unfolding. They must stay accepted.
+#
+# At the end, vectors of earlier suites that defined operations by
+# placeholders, written again with honest definitions.
 import json, os, sys
 
 META = '{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}'
@@ -143,16 +147,19 @@ def bool_block(w):
     w.inductive("Bool", [("Bool.false", BOOL, 0), ("Bool.true", BOOL, 0)], rec_type, [lams(head, v("false")), lams(head, v("true"))], False)
 
 
-_fresh = [0]
+_depth = [0]
 
 
 def nrec(motive_ty, zero, step, major):
     """Nat.rec.{1} with the constant motive `fun _ => motive_ty`; `step` is
-    a function of the predecessor and the recursive result (binders with
-    names of their own, so that a nested recursion cannot capture them)."""
-    _fresh[0] += 1
-    n, ih = f"n{_fresh[0]}", f"ih{_fresh[0]}"
+    a function of the predecessor and the recursive result. Their binders
+    are named by how deep the recursion is nested in other steps, so that
+    an inner one cannot capture them and a definition's names do not
+    depend on what else this script writes."""
+    _depth[0] += 1
+    n, ih = f"n{_depth[0]}", f"ih{_depth[0]}"
     st = lams([(n, NAT), (ih, motive_ty)], step(v(n), v(ih)))
+    _depth[0] -= 1
     return app(c("Nat.rec", ONE), lam("t", NAT, motive_ty), zero, st, major)
 
 
@@ -200,8 +207,35 @@ HONEST = {
                              lam("b", NAT, TRUE),
                              lambda n, ih: lam("b", NAT, nrec(BOOL, FALSE, lambda m, _: app(ih, m), v("b"))), v("x")), v("y")))),
 }
+# div and mod as Lean has them, by recursion on fuel through a helper that
+# tests `Nat.ble y x`, without Decidable: the helper takes two proofs (of
+# Top here), and hands its second one to the recursive call.
+GO = pi("y", NAT, pi("hy", c("Top"), pi("fuel", NAT, pi("x", NAT, pi("h", c("Top"), NAT)))))
+def go_body(stop, step):
+    """fun y hy fuel x h => Nat.rec (fun x h => 0) (fun n ih x h =>
+    Bool.rec (stop x) (step (ih (sub x y) h)) (ble y x)) fuel x h"""
+    m = pi("a", NAT, pi("p", c("Top"), NAT))
+    def st(n, ih):
+        rec = app(ih, app(c("Nat.sub"), v("a"), v("y")), v("p"))
+        return lams([("a", NAT), ("p", c("Top"))], brec(NAT, stop(v("a")), step(rec), app(c("Nat.ble"), v("y"), v("a"))))
+    return lams([("y", NAT), ("hy", c("Top")), ("fuel", NAT), ("x", NAT), ("h", c("Top"))],
+                app(nrec(m, lams([("a", NAT), ("p", c("Top"))], ZERO), st, v("fuel")), v("x"), v("h")))
+def go_call(name, fuel, x): return app(c(name), v("y"), c("top"), fuel, x, c("top"))
+HONEST.update({
+    "div.go": (GO, go_body(lambda x: ZERO, succ)),
+    # div x y = if 1 ≤ y then go y _ (succ x) x _ else 0
+    "div": (NNN, XY(brec(NAT, ZERO, go_call("Nat.div.go", succ(v("x")), v("x")), app(c("Nat.ble"), succ(ZERO), v("y"))))),
+    "modCore.go": (GO, go_body(lambda x: x, lambda r: r)),
+    "modCore": (NNN, XY(brec(NAT, v("x"), go_call("Nat.modCore.go", succ(v("x")), v("x")), app(c("Nat.ble"), lit(1), v("y"))))),
+    # mod 0 y = 0; mod (succ n) y = if y ≤ succ n then modCore (succ n) y else succ n
+    "mod": (NNN, XY(nrec(NAT, ZERO, lambda n, ih: brec(NAT, succ(n), app(c("Nat.modCore"), succ(n), v("y")), app(c("Nat.ble"), v("y"), succ(n))), v("x")))),
+    "shiftRight": (NNN, XY(nrec(NAT, v("x"), lambda n, ih: app(c("Nat.div"), ih, lit(2)), v("y")))),
+})
 # what each operation's equations name, declared first
-NEEDS = {"add": [], "pred": [], "sub": ["pred"], "mul": ["add"], "pow": ["add", "mul"], "shiftLeft": ["add", "mul"], "beq": [], "ble": []}
+NEEDS = {"add": [], "pred": [], "sub": ["pred"], "mul": ["add"], "pow": ["add", "mul"], "shiftLeft": ["add", "mul"], "beq": [], "ble": [],
+         "div": ["ble", "pred", "sub", "div.go"], "mod": ["ble", "pred", "sub", "modCore.go", "modCore"],
+         "shiftRight": ["ble", "pred", "sub", "div.go", "div"]}
+BOOL_OPS = ("beq", "ble", "div", "mod", "shiftRight")
 FIRST = XY(v("x"))
 CONST_TRUE = XY(TRUE)
 
@@ -257,6 +291,12 @@ BAD = {
     "beq_forged": ("beq", [], CONST_TRUE, always("IsTrue", lambda x: N("beq", x, lit(1)), lit(0))),
     # ble := fun x y => true; ble 1 0 is false
     "ble_forged": ("ble", [], CONST_TRUE, always("IsTrue", lambda x: N("ble", x, lit(0)), lit(1))),
+    # div := fun x y => x; div 1 2 is 0
+    "div_forged": ("div", NEEDS["div"], FIRST, keeps("NonZero", lambda x: N("div", x, lit(2)), 1)),
+    # mod := fun x y => x; mod 1 1 is 0
+    "mod_forged": ("mod", NEEDS["mod"], FIRST, keeps("NonZero", lambda x: N("mod", x, lit(1)), 1)),
+    # shiftRight := fun x y => x; shiftRight 1 1 is 0
+    "shiftRight_forged": ("shiftRight", NEEDS["shiftRight"], FIRST, keeps("NonZero", lambda x: N("shiftRight", x, lit(1)), 1)),
     # beq with ble's body: wrong only at beq 0 (succ x)
     "beq_is_ble": ("beq", [], HONEST["ble"][1], always("IsTrue", lambda x: N("beq", ZERO, succ(x)), lit(0))),
     # ble with beq's body
@@ -265,11 +305,54 @@ BAD = {
 
 out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "tests", "adv")
 for name, (o, before, body, (lty, lval, inst)) in BAD.items():
-    w = prelude(o in ("beq", "ble"))
+    w = prelude(o in BOOL_OPS)
     for b in before: op(w, b)
     op(w, o, body)
     contradiction(w, lty, lval, inst)
     w.save(f"{out}/bad_natdef_{name}.ndjson")
+
+# div is as it should be, through a Nat.div.go that returns x: div x 2 = x
+w = prelude(True)
+for b in ("ble", "pred", "sub"): op(w, b)
+w.defn("Nat.div.go", GO, lams([("y", NAT), ("hy", c("Top")), ("fuel", NAT), ("x", NAT), ("h", c("Top"))], v("x")))
+op(w, "div")
+contradiction(w, *keeps("NonZero", lambda x: N("div", x, lit(2)), 1))
+w.save(f"{out}/bad_natdef_div_forged_go.ndjson")
+
+# the helper counts nothing (modCore.go's body under div.go's name): the
+# quotient is always 0. No lemma over a variable shows it by reduction, so
+# the file has no contradiction in it; a kernel that trusts the definition
+# accepts it and computes 4 / 2 = 2 where the definition gives 0.
+w = prelude(True)
+for b in ("ble", "pred", "sub"): op(w, b)
+w.defn("Nat.div.go", GO, go_body(lambda x: ZERO, lambda r: r))
+op(w, "div")
+w.save(f"{out}/bad_natdef_div_go_no_count.ndjson")
+
+# mod is as it should be, through a Nat.modCore.go that returns x:
+# mod (succ x) 1 = succ x
+w = prelude(True)
+for b in ("ble", "pred", "sub"): op(w, b)
+w.defn("Nat.modCore.go", GO, lams([("y", NAT), ("hy", c("Top")), ("fuel", NAT), ("x", NAT), ("h", c("Top"))], v("x")))
+op(w, "modCore"); op(w, "mod")
+contradiction(w, *always("NonZero", lambda x: N("mod", succ(x), lit(1)), lit(0)))
+w.save(f"{out}/bad_natdef_mod_forged_go.ndjson")
+
+# mod without the case of a zero divisor: mod (succ x) 0 = 0 where the
+# native arithmetic has succ x (modCore's test of 1 ≤ y dropped, and the
+# helper stops at fuel 0 with 0)
+w = prelude(True)
+for b in ("ble", "pred", "sub", "modCore.go"): op(w, b)
+w.defn("Nat.modCore", NNN, XY(go_call("Nat.modCore.go", succ(v("x")), v("x"))))
+op(w, "mod")
+w.save(f"{out}/bad_natdef_mod_no_zero_divisor.ndjson")
+
+# div with no helper declared (the recursion written out in its own body)
+w = prelude(True)
+for b in ("ble", "pred", "sub"): op(w, b)
+w.defn("Nat.quot.go", *HONEST["div.go"])
+op(w, "div", XY(brec(NAT, ZERO, go_call("Nat.quot.go", succ(v("x")), v("x")), app(c("Nat.ble"), succ(ZERO), v("y")))))
+w.save(f"{out}/bad_natdef_div_no_go.ndjson")
 
 # sub's body is honest about a Nat.pred that is the identity: sub x 1 = x
 w = prelude(False)
@@ -325,11 +408,17 @@ GOOD = {
                       open_eq(w, "step", N("pow", v("x"), succ(v("y"))), N("mul", N("pow", v("x"), v("y")), v("x")))),
     "shiftLeft": lambda w: (uses(w, "native", "IsOne", N("shiftLeft", lit(1), lit(0))), uses(w, "zero", "IsZero", N("shiftLeft", lit(0), lit(9))),
                             open_eq(w, "step", N("shiftLeft", v("x"), succ(v("y"))), N("shiftLeft", N("mul", lit(2), v("x")), v("y")))),
+    "div": lambda w: (uses(w, "native", "IsOne", N("div", lit(7), lit(4))), uses(w, "zero", "IsZero", N("div", lit(7), lit(0))),
+                      uses(w, "exact", "IsOne", N("sub", N("div", lit(100), lit(7)), lit(13)))),
+    "mod": lambda w: (uses(w, "native", "IsOne", N("mod", lit(7), lit(3))), uses(w, "zero", "IsOne", N("mod", lit(1), lit(0))),
+                      uses(w, "small", "IsOne", N("mod", lit(1), lit(5))), uses(w, "exact", "IsZero", N("mod", lit(91), lit(7)))),
+    "shiftRight": lambda w: (uses(w, "native", "IsOne", N("shiftRight", lit(5), lit(2))), uses(w, "zero", "IsZero", N("shiftRight", lit(5), lit(3))),
+                             open_eq(w, "step", N("shiftRight", v("x"), succ(v("y"))), N("div", N("shiftRight", v("x"), v("y")), lit(2)))),
     "beq": lambda w: (uses(w, "native", "IsTrue", N("beq", lit(6), lit(6))), uses(w, "differ", "IsFalse", N("beq", lit(6), lit(7)))),
     "ble": lambda w: (uses(w, "native", "IsTrue", N("ble", lit(6), lit(7))), uses(w, "above", "IsFalse", N("ble", lit(7), lit(6)))),
 }
 for o, probes in GOOD.items():
-    w = prelude(o in ("beq", "ble"))
+    w = prelude(o in BOOL_OPS)
     for b in NEEDS[o]: op(w, b)
     op(w, o)
     probes(w)
@@ -337,22 +426,23 @@ for o, probes in GOOD.items():
 
 # every checked operation in one file, each used natively after the others
 w = prelude(True)
-for o in ("add", "pred", "sub", "mul", "pow", "shiftLeft", "beq", "ble"): op(w, o)
+for o in ("add", "pred", "sub", "mul", "pow", "shiftLeft", "beq", "ble", "div.go", "div", "modCore.go", "modCore", "mod", "shiftRight"): op(w, o)
 uses(w, "all", "IsOne", N("sub", N("shiftLeft", N("pow", lit(2), lit(3)), N("mul", lit(1), lit(2))), N("add", lit(30), lit(1))))
 uses(w, "decide", "IsTrue", N("beq", N("mul", lit(6), lit(7)), lit(42)))
 uses(w, "order", "IsTrue", N("ble", N("pow", lit(2), lit(10)), lit(1024)))
+uses(w, "divide", "IsOne", N("mod", N("div", N("shiftRight", lit(1000), lit(3)), lit(4)), lit(6)))
 w.save(f"{out}/good_natdef_all.ndjson")
 
 # Vectors of an earlier suite whose subject is the native arithmetic on wide
 # literals, not the definitions: they defined every operation as `fun a b =>
-# a`, which the check now rejects. Written again here with honest add, mul
-# and shiftLeft. land is not checked (README), and stays a placeholder; so
-# does shiftRight, which with a universe parameter is no built-in at all
-# and unfolds to its body.
+# a`, which the check now rejects. Written again here with honest add, mul,
+# shiftLeft and (through div) shiftRight. land is not checked (README), and
+# stays a placeholder; so does a shiftRight with a universe parameter, which
+# is no built-in at all and unfolds to its body.
 def wide_mask(name, levelled, k):
-    w = W(); nat_block(w)
-    for o in ("add", "mul", "shiftLeft"): op(w, o)
-    w.defn("Nat.shiftRight", NNN, FIRST, lp=("u",) if levelled else ())
+    w = prelude(True)
+    for o in ("add", "mul", "shiftLeft") + (() if levelled else ("ble", "pred", "sub", "div.go", "div", "shiftRight")): op(w, o)
+    if levelled: w.defn("Nat.shiftRight", NNN, FIRST, lp=("u",))
     w.defn("Nat.land", NNN, FIRST)
     shr = c("Nat.shiftRight", 0) if levelled else c("Nat.shiftRight")
     low = N("shiftLeft", lit(5), lit(8388685))
@@ -366,4 +456,23 @@ wide_mask("good_nat_large_land_shift_31", False, 10)
 wide_mask("bad_nat_large_land_shift_31", False, 5)
 wide_mask("good_nat_large_land_shift_levelled_31", True, 5)
 wide_mask("bad_nat_large_land_shift_levelled_31", True, 10)
+
+
+# The same for the vectors of a shiftRight with a universe parameter under
+# land and mod (it unfolds to its body, 5; the native shift would give 2):
+# mod is honest here, land a placeholder.
+def bits(name, with_mod, pred):
+    w = prelude(True)
+    for o in NEEDS["mod"] + ["mod"]: op(w, o)
+    w.defn("Nat.land", NNN, FIRST)
+    w.defn("Nat.shiftRight", NNN, FIRST, lp=("u",))
+    shifted = app(c("Nat.shiftRight", 0), lit(5), lit(1))
+    uses(w, "t", pred, N("mod", shifted, lit(2)) if with_mod else N("land", shifted, lit(1)))
+    w.save(f"{out}/{name}.ndjson")
+
+
+bits("good_nat_bits_levelled_31", False, "IsOne")
+bits("bad_nat_bits_levelled_31", False, "IsZero")
+bits("good_nat_bits_mod_levelled_31", True, "IsOne")
+bits("bad_nat_bits_mod_levelled_31", True, "IsZero")
 print("natdef vectors written")
