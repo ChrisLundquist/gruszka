@@ -131,8 +131,17 @@ A projection has its high bit set and cannot index the value arena.
 Rollback truncates the values with their spines, or leaves a marker
 that cannot match a neutral.
 
-Other non-empty neutrals use an open-addressing table per worker
-with entries `(tag, value id)`. Each tag is
+Other non-empty neutrals use open-addressing tables per worker. The
+larger of the last two argument ids selects a range. A single argument
+selects its own range. The first table handles ids below 65,536 and
+keys with a projection in either selected position. The range depends
+only on the complete spine, including when the arguments arrive in two
+parts. Within a table the full head and every elimination must match.
+A new table leaves all other slots valid. Each undo record identifies
+the table as well as its slot. Only the first table is retained across
+sessions.
+
+Each entry is a `(tag, value id)` pair. Each tag is
 the hash's high word, whose top bits are the entry's home slot, so a
 growth, a rebuild below a region's mark and a deletion move entries by
 their tags alone. Before, each moved entry was rehashed from its value

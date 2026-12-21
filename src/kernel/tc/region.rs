@@ -51,7 +51,7 @@ pub(super) enum Undo {
     /// the one-entry environment of this value was recorded (`Worker::senv`)
     Senv(u32),
     /// a slot of the spine table / frame table taken (undone in reverse)
-    Sp(u32),
+    Sp(u32, u32),
     Ft(u32),
     Nat(u64),
     BigNat(u64),
@@ -983,7 +983,8 @@ impl Worker {
         let log: Vec<Undo> = self.undo.drain(r.ul..).collect();
         // SK_REGION_DELALL=1 (knobs, region gate): deletion by key at
         // every rollback, so the gate exercises it
-        let sp_ok = self.sp.grows == r.spg && !self.reg_delall;
+        // A saturated movement count cannot identify a stable slot.
+        let sp_ok = self.sp.grows != u32::MAX && self.sp.grows == r.spg && !self.reg_delall;
         let ft_ok = self.ftab.grows == r.ftg && !self.reg_delall;
         let mut memos: Vec<(V, Memo)> = Vec::new();
         // entries that name no dead id stay facts; an open parent region
@@ -1021,9 +1022,9 @@ impl Worker {
                     }
                     continue;
                 }
-                Undo::Sp(s) => {
+                Undo::Sp(group, s) => {
                     if sp_ok {
-                        self.sp.unadd(*s as usize);
+                        self.sp.unadd(*group, *s);
                     }
                     continue;
                 }
@@ -1898,6 +1899,27 @@ fn computed_nats_keep_content_ids_across_region_cuts() {
 }
 
 #[test]
+fn a_saturated_spine_generation_uses_keys_on_rollback() {
+    let mut w = rollback_worker();
+    let ty = w.intern(Val::Sort(ZERO)).unwrap();
+    let x = w.fresh(ty).unwrap();
+    let h = Head::Const(0, LL_EMPTY);
+    let root = w.neu(h, EMPTY, &[x]).unwrap();
+    w.sp.grows = u32::MAX;
+    let mark = w.reg_open_marks();
+    for _ in 0..1024 {
+        let arg = w.mk(Val::Sort(ZERO)).unwrap();
+        w.neu(h, EMPTY, &[arg]).unwrap();
+    }
+    // Growth changed the slot indices without changing the saturated
+    // counter. Only the root should survive.
+    assert_eq!(w.sp.grows, u32::MAX);
+    assert_eq!(w.reg_cut(&mark, vec![], root), Ok(root));
+    assert_eq!(w.sp.entries().collect::<Vec<_>>(), [root]);
+    assert_eq!(w.neu(h, EMPTY, &[x]).unwrap(), root);
+}
+
+#[test]
 fn binary_neutrals_find_both_argument_orders_and_forget_cut_slots() {
     let mut w = rollback_worker();
     let head = Head::Const(0, LL_EMPTY);
@@ -1997,7 +2019,7 @@ fn early_regions_wait_for_fresh_values_and_many_environments() {
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 14 workers), even when
+    // worker its own pair of block arenas (room for 15 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
@@ -2006,7 +2028,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 14).unwrap();
+        region().layout(env.main.len(), 15).unwrap();
         env
     });
     let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
