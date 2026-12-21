@@ -8043,6 +8043,13 @@ impl Worker {
     /// one written (issue #5). It must be declared before, usable by the
     /// declaration (`check_safety`) and the built-in inductive
     /// (`Known::nat_ok`, `string_ok`), as the literal stands for one.
+    ///
+    /// `string_ok` says nothing of String's constructors, so a string
+    /// literal is a String only as its expansion (`str_lit_expand`), a
+    /// term the file could have written. Its type therefore asks for the
+    /// expansion's constants, declared before and of the built-ins'
+    /// types. Without them the literal would be an element of whatever
+    /// inductive type the file names String, an empty one included.
     fn lit_type(&mut self, nat: bool) -> R<V> {
         let name = if nat { "Nat" } else { "String" };
         let r = self.kvis(if nat { 0 } else { 17 });
@@ -8053,6 +8060,18 @@ impl Worker {
         let k = self.env.known;
         if !(if nat { k.nat_ok } else { k.string_ok }) {
             return reject(format!("{name} is not the built-in inductive type a literal needs"));
+        }
+        if !nat {
+            let rows = [self.kvis(18), self.kvis(20), self.kvis(21), self.kvis(22), self.kvis(23)];
+            if rows.contains(&NONE) {
+                return reject("a string literal needs String.ofList, List.nil, List.cons, Char and Char.ofNat declared before it");
+            }
+            for r in rows {
+                self.check_safety(r)?;
+            }
+            if !k.string_expand_ok {
+                return reject("String.ofList, List, Char and Char.ofNat are not the built-ins a string literal needs");
+            }
         }
         self.mk_const(r, LL_EMPTY)
     }

@@ -1676,3 +1676,48 @@ lhs = w.app(cQ, w.app(w.const(S), w.ex(natVal="0")))
 w.thm(w.name("bad"), w.pi(h, lhs, w.app(cQ, w.ex(natVal="1"))), w.lam(h, lhs, w.bvar(0)))
 w.save(f"{out}/bad_issue5_nat_succ_not_ctor.ndjson")
 print("issue 5 literal vectors written")
+# ---- a string literal is a String only as its expansion
+# `String.ofList [Char.ofNat c, ...]`: without those constants, declared
+# before and of the built-ins' types, the literal would be an element of
+# whatever inductive type the file names String.
+def string_only(with_ctor, forged=False):
+    # inductive String : Type, with no constructor or with
+    # String.mk : False → String; bad : False := String.rec ... "x"
+    # forged: the expansion's names are declared, as axioms of type Prop
+    w, prop, f = base(); cF = w.const(f)
+    one = w.succ(0); ty = w.sort(one)
+    u = w.name("u"); lu = lvl_param(w, u)
+    S = w.name("String"); mk = w.name("mk", pre=S); rec = w.name("rec", pre=S)
+    h = w.name("h"); mo = w.name("motive"); t = w.name("t"); mkb = w.name("mk")
+    cS = w.const(S); cMk = w.const(mk)
+    if forged:
+        L = w.name("List"); C = w.name("Char")
+        for nm in (w.name("nil", pre=L), w.name("cons", pre=L), C, w.name("ofNat", pre=C), w.name("ofList", pre=S)):
+            w.axiom(nm, prop)
+    mk_ty = w.pi(h, cF, cS)
+    mot_ty = w.pi(t, cS, w.sort(lu))
+    minor_ty = w.pi(h, cF, w.app(w.bvar(1), w.app(cMk, w.bvar(0))))
+    major = lambda depth: w.pi(t, cS, w.app(w.bvar(depth), w.bvar(0)))
+    if with_ctor:
+        rec_ty = w.pi(mo, mot_ty, w.pi(mkb, minor_ty, major(2)), "implicit")
+        rhs = w.lam(mo, mot_ty, w.lam(mkb, minor_ty, w.lam(h, cF, w.app(w.bvar(1), w.bvar(0)))))
+        ctors = [{"cidx": 0, "induct": S, "isUnsafe": False, "levelParams": [], "name": mk, "numFields": 1, "numParams": 0, "type": mk_ty}]
+        rules = [{"ctor": mk, "nfields": 1, "rhs": rhs}]
+    else:
+        rec_ty = w.pi(mo, mot_ty, major(1), "implicit")
+        ctors = []; rules = []
+    w.lines.append(json.dumps({"inductive": {
+        "ctors": ctors,
+        "recs": [{"all": [S], "isUnsafe": False, "k": False, "levelParams": [u], "name": rec, "numIndices": 0, "numMinors": len(ctors), "numMotives": 1, "numParams": 0,
+                  "rules": rules, "type": rec_ty}],
+        "types": [{"all": [S], "ctors": [c["name"] for c in ctors], "isRec": False, "isReflexive": False, "isUnsafe": False, "levelParams": [], "name": S,
+                   "numIndices": 0, "numNested": 0, "numParams": 0, "type": ty}]}}))
+    v = w.app(w.const(rec, [0]), w.lam(t, cS, cF))
+    if with_ctor:
+        v = w.app(v, w.lam(h, cF, w.bvar(0)))
+    w.thm(w.name("bad"), cF, w.app(v, w.ex(strVal="x")))
+    return w
+string_only(False).save(f"{out}/bad_string_literal_empty_type.ndjson")
+string_only(True).save(f"{out}/bad_string_literal_no_expansion.ndjson")
+string_only(False, forged=True).save(f"{out}/bad_string_literal_forged_expansion.ndjson")
+print("string literal vectors written")
