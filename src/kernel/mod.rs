@@ -702,7 +702,7 @@ fn write_kompot(
                 }
             }
             match t.lock().unwrap().take() {
-                Some(t) => kompot::Trace { uncarryable: t.uncarryable, recheck: false, untraced: false, reads: t.reads, absent: t.absent },
+                Some(t) => kompot::Trace { uncarryable: t.uncarryable, recheck: t.recheck, untraced: false, reads: t.reads, absent: t.absent },
                 None => kompot::Trace::default(),
             }
         })
@@ -1165,6 +1165,8 @@ pub fn run() {
         .filter(|&m| (4..=1 << 20).contains(&m))
         .map_or(1 << 30, |m| m << 20);
     let stack_limit = stack - (stack / 4).min(64 << 20);
+    let producer = pins.as_ref().map(|p| kompot_producer(workers, p.exe.sha256));
+    tc::validate_nat_ops(env, shared, first_fail, stack, stack_limit, producer);
     // per worker: declaration being checked (u32::MAX: none)
     let running: Vec<AtomicU32> = (0..active).map(|_| AtomicU32::new(u32::MAX)).collect();
     // milestone 37: when each worker's current declaration began (ms since

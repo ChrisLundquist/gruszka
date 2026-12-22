@@ -1417,13 +1417,28 @@ full check rejects.
   → Nat` (`Nat → Nat → Bool` for `beq` and `ble`), checked syntactically
   at load (`op_own`), with `Nat` the built-in inductive (`nat_ok`) and,
   for `beq` and `ble`, `Bool` the built-in one (`bool_ok`: `Bool : Type`,
-  safe, `Bool.false` then `Bool.true`, no fields). Its body is checked
-  like any definition's; its agreement with the native arithmetic is
-  trusted (README, Nat arithmetic is trusted). Kompot reads the sigs the
-  decision rests on (`Env::nat_op`): the operation's own; Nat's and, for
-  `beq` and `ble`, Bool's only when the operation's own sig would make it
-  the built-in (a constant of another type does not depend on the blocks).
-  Vectors: `{good,bad}_natop_*`.
+  safe, `Bool.false` then `Bool.true`, no fields). These filters supply
+  candidates to `tc/nat_ops.rs`. A separate worker runs in declaration
+  order before the parallel check, with the current operation invisible.
+  It compares the body on fresh variables against the recursion equations
+  using kernel defeq. A failed check leaves ordinary unfolding enabled.
+  Each success installs one byte in the original per-row dispatch table.
+  The worker borrows both overflow arenas until the pass ends.
+  For div and mod the loop state is the dividend, and for gcd and bitwise
+  operations it is a pair. Initial fuel is one more than the first
+  coordinate. Each recursive step decreases that coordinate and consumes
+  one unit of fuel, so the zero-fuel case is unreachable. The check
+  follows stuck recursors to the required Boolean guard and evaluates both
+  outcomes with the same eliminators. Only arguments of proposition type
+  can be replaced with fresh proofs. A derivation that exhausts the
+  speculative rule budget also falls back to unfolding.
+  Tests live in `tests/adv/*natop_*`.
+- Kompot records the reads of each admission check. Looking up the
+  decision imports the operation body and the recorded reads into the
+  consumer's trace once, including any earlier decisions used by the
+  check. This applies to failed candidates too. For a dependency outside
+  the operation's static key, the consumer gets the `recheck` flag so
+  neither carry path can lose the dependency.
 - The generation counter of the direct tables (`cgen_bump`), the
   rollback epoch of opaque name leaves (`reg_epoch`) and the ids of
   used-entry keys (`uenv_next`) cannot wrap into a value still in use: a

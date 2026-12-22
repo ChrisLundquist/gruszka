@@ -26,7 +26,7 @@ use smallvec::SmallVec;
 /// before a rule is derived (nano-lean's and Pestka's 32; SK_RULE_HOT).
 pub(super) const RULE_HOT: u32 = 32;
 /// Ticks one derivation may take (nano-lean's budget).
-const BUDGET: u32 = 1 << 16;
+pub(super) const BUDGET: u32 = 1 << 16;
 /// A derivation's whole cost is bounded by the work it serves: all
 /// derivations of the worker take at most 1/RULE_SHARE of its ticks (plus
 /// one budget, so that the first one can run).

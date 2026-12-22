@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 mod frames;
 mod ground;
 mod names;
+mod nat_ops;
+pub(super) use nat_ops::validate_nat_ops;
 mod region;
 mod rules;
 pub(crate) mod spines;
@@ -1792,10 +1794,13 @@ macro_rules! sess_tables {
 
 impl Worker {
     pub fn new(env: &'static Env<'static>, shared: &'static Shared, first_fail: &'static AtomicU32, stack_limit: usize, trace: bool) -> Worker {
+        let region = super::env::region();
+        Self::new_in(env, shared, first_fail, stack_limit, trace, (region.take(), region.take()))
+    }
+
+    fn new_in(env: &'static Env<'static>, shared: &'static Shared, first_fail: &'static AtomicU32, stack_limit: usize, trace: bool,
+              (blk, stash_blk): (Cols, Cols)) -> Worker {
         let x = 0u8;
-        // milestone 18: the session's and the scratch arena's slabs
-        let blk = super::env::region().take();
-        let stash_blk = super::env::region().take();
         Worker {
             env,
             m: blk.base,

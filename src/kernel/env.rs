@@ -825,6 +825,9 @@ impl<T: Copy> Sealed<T> {
 /// What one declaration's check read, as Kompot's TRACES has it.
 #[derive(Default, Clone, Debug)]
 pub struct Trace {
+    /// A validation read outside the static key needs a fresh check
+    /// even if the ordinary Merkle closure did not change.
+    pub recheck: bool,
     pub uncarryable: bool,
     /// `const << 2 | part`, sorted, no duplicates
     pub reads: Vec<u64>,
@@ -834,6 +837,8 @@ pub struct Trace {
 
 #[derive(Default)]
 struct TraceBuf {
+    nat_seen: u16,
+    recheck: bool,
     /// per row: the parts read in this declaration
     mask: Vec<u8>,
     touched: Vec<u32>,
@@ -1024,6 +1029,27 @@ impl Tracer {
             }
         }
     }
+    /// Import the whole decision once per consumer, including decisions
+    /// used when validating this one. Sig reads here are explicit because
+    /// a prerequisite operation may have been looked up by name.
+    fn nat_validation(&self, op: usize, row: u32) {
+        let mask = 1u16 << op;
+        if self.b().nat_seen & mask != 0 {
+            return;
+        }
+        self.b().nat_seen |= mask;
+        let t = self.names.unwrap().nat_traces[op].get().expect("completed Nat validation");
+        self.b().recheck |= t.recheck;
+        // An operation's own body isn't a read of its own trace.
+        self.read(row, P_VALUE);
+        for &read in &t.reads {
+            self.read_slow((read >> 2) as u32, (read & 3) as u8);
+        }
+        for &i in &t.absent {
+            self.absent(i);
+        }
+    }
+
     /// The check used work done for another declaration (`site` names
     /// it). Recording means `--brew`, `--drink` or `--kompot-trap`, in which
     /// every declaration is checked on its own (Kompot 0, section 6,
@@ -1094,6 +1120,8 @@ impl Tracer {
             }
             b.touched.clear();
             b.absent.clear();
+            b.nat_seen = 0;
+            b.recheck = false;
             b.uncarryable = false;
             b.own = (first, first + n);
         }
@@ -1114,7 +1142,7 @@ impl Tracer {
         reads.sort_unstable();
         let mut absent = b.absent.clone();
         absent.sort_unstable();
-        Trace { uncarryable: b.uncarryable, reads, absent }
+        Trace { uncarryable: b.uncarryable, recheck: b.recheck, reads, absent }
     }
 }
 }
@@ -1294,6 +1322,8 @@ pub const BUILTINS: &[&[&str]] = &[
 /// says so (universe parameters, not a safe definition, another type);
 /// NAT_BLOCKS: its sig would do, Nat's block (NAT_BLOCKS_BOOL: or Bool's,
 /// for beq and ble) is not the built-in's.
+// NAT_FAILED + op: its signature qualified but its equations failed.
+const NAT_FAILED: u8 = 128;
 const NAT_OWN: u8 = 254;
 const NAT_BLOCKS: u8 = 255;
 const NAT_BLOCKS_BOOL: u8 = 253;
@@ -1333,7 +1363,11 @@ pub struct Env<'f> {
     /// Per row: 1 + index into NAT_OPS, 100 Nat.succ, 0 other (Lean's
     /// kernel computes these on literals and nothing else: Nat.log2 and the
     /// rest unfold from their definitions).
-    nat_op: Vec<u8>,
+    nat_op: Vec<std::sync::atomic::AtomicU8>,
+    /// Safe definitions with the right signature, in declaration order.
+    pub nat_candidates: Vec<(u32, usize)>,
+    /// Tracing only. Earlier decisions can be read while proving later ones.
+    nat_traces: Vec<std::sync::OnceLock<Trace>>,
     /// The file's inductive types carry the flags of lean4export 3.2
     /// (every one of them: the reader rejects a file mixing flagged and
     /// unflagged blocks).
@@ -1370,16 +1404,27 @@ impl<'f> Env<'f> {
     pub fn known_row(&self, canon: u32) -> u32 {
         self.row_of_canon.get(canon as usize).copied().unwrap_or(NONE)
     }
+    pub(super) fn native_enabled(&self, row: u32) -> bool {
+        (1..=NAT_OPS.len() as u8).contains(&self.nat_op[row as usize].load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Only the pre-pass writes this table. It joins before workers start.
+    pub(super) fn finish_nat_op(&self, row: u32, op: usize, ok: bool, trace: Trace) {
+        if KOMPOT {
+            self.nat_traces[op].set(trace).expect("one decision per operation");
+        }
+        let code = if ok { 1 + op as u8 } else if KOMPOT { NAT_FAILED + op as u8 } else { 0 };
+        self.nat_op[row as usize].store(code, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// `nat_op` of a row: nonzero only for the built-in Nat operation (a
     /// safe definition, no universe parameters, the built-in's type, Nat
-    /// the built-in, and Bool for beq and ble), which the check relies on
-    /// (its sig, Nat's and Bool's).
-    /// A row with the name of a Nat operation that is not the built-in
-    /// answers 0 from the sigs the refusal rests on, which are read just the
-    /// same: its own (NAT_OWN), and the blocks' when its own would do.
+    /// the built-in, Bool for beq and ble, and verified equations).
+    /// Kompot records the sig filters and, for every candidate, the
+    /// validation reads behind either answer.
     #[inline(always)]
     pub fn nat_op(&self, tr: &Tracer, row: u32) -> u8 {
-        let x = self.nat_op[row as usize];
+        let x = self.nat_op[row as usize].load(std::sync::atomic::Ordering::Relaxed);
         // the plain checker's loader stores 0 for a row that is not the built-in
         if KOMPOT && x != 0 {
             // a rule by the constant's name
@@ -1395,7 +1440,7 @@ impl<'f> Env<'f> {
             }
             // beq and ble (1 + 6, 1 + 7): so is Bool (their type names it),
             // whose block decides as well
-            if x == 7 || x == 8 || x == NAT_BLOCKS_BOOL {
+            if x == 7 || x == 8 || x == NAT_BLOCKS_BOOL || x == NAT_FAILED + 6 || x == NAT_FAILED + 7 {
                 let b = self.known_row(self.known.bool);
                 if b != NONE && self.consts.decl(b) < self.consts.decl(row) {
                     tr.builtin(b);
@@ -1403,6 +1448,15 @@ impl<'f> Env<'f> {
             }
             if x == NAT_BLOCKS || x == NAT_BLOCKS_BOOL {
                 return 0;
+            }
+            traced! {
+                if x >= NAT_FAILED {
+                    tr.nat_validation((x - NAT_FAILED) as usize, row);
+                    return 0;
+                }
+                if x <= NAT_OPS.len() as u8 {
+                    tr.nat_validation((x - 1) as usize, row);
+                }
             }
         }
         x
@@ -2146,12 +2200,11 @@ fn load_into<'f>(
         })
         && bool_ctor(known.bool_false, 0)
         && bool_ctor(known.bool_true, 1);
-    // a Nat operation is the built-in when Nat is, it is a safe definition
+    // A Nat operation is a candidate when Nat is, it is a safe definition
     // (not an axiom, opaque or theorem) with no universe parameters and the
     // built-in's type (`Nat → Nat → Nat`; `Nat → Nat → Bool` for beq and
     // ble, Bool the built-in's); otherwise it is an ordinary constant. Its
-    // body is checked as any definition's, but computed natively: that its
-    // arithmetic agrees with the body is trusted (README, Trust surface).
+    // body has to pass the kernel equations before the rule is enabled.
     // (the operation's own sig: whether the blocks matter at all)
     let dec = |j: usize| NAT_OPS[j] == "beq" || NAT_OPS[j] == "ble";
     let op_own = |c: &ConstInfo, j: usize| -> bool {
@@ -2160,14 +2213,16 @@ fn load_into<'f>(
             && matches!(c.kind, CKind::Defn { safety: 0, .. })
             && is_arrow(c.ty, &is_nat, &|u| is_arrow(u, &is_nat, &|t| is_const(t, res)))
     };
-    let mut nat_op = vec![0u8; ld.consts.len()];
+    let mut nat_candidates = Vec::new();
+    let mut nat_op = Vec::with_capacity(ld.consts.len());
     for (i, c) in ld.consts.iter().enumerate() {
         let cn = st.name_canon[c.name as usize];
         let x = if let Some(j) = known.nat_ops.iter().position(|&x| x == cn && x != NONE) {
             if !op_own(c, j) {
                 NAT_OWN
             } else if known.nat_ok && (!dec(j) || bool_ok) {
-                1 + j as u8
+                nat_candidates.push((i as u32, j));
+                0
             } else if dec(j) {
                 NAT_BLOCKS_BOOL
             } else {
@@ -2183,10 +2238,7 @@ fn load_into<'f>(
         // a row of a built-in's name that is not the built-in answers 0
         // from the sigs the refusal rests on, which Kompot reads just the
         // same (`Env::nat_op`)
-        nat_op[i] = x;
-        if x >= NAT_BLOCKS_BOOL && !KOMPOT {
-            nat_op[i] = 0;
-        }
+        nat_op.push(if x >= NAT_BLOCKS_BOOL && !KOMPOT { 0 } else { x }.into());
     }
     // milestone 24s: the quotient package's names are reserved. Lean's
     // kernel adds Quot, Quot.mk, Quot.lift and Quot.ind together at the
@@ -2214,6 +2266,8 @@ fn load_into<'f>(
     st.blocks = Vec::new();
     Ok(Env {
         nat_op,
+        nat_candidates,
+        nat_traces: if KOMPOT { (0..NAT_OPS.len()).map(|_| Default::default()).collect() } else { vec![] },
         bytes,
         st,
         main,

@@ -111,3 +111,46 @@ fn a_sample_of_zero_traps_nothing_and_a_full_one_traps_every_carried_declaration
         let _ = std::fs::remove_file(f);
     }
 }
+
+#[test]
+fn changing_only_the_add_helper_invalidates_a_native_multiplication() {
+    // The final theorem and Nat.mul and Nat.add themselves are identical.
+    // The step of Nat.add._f loses its successor in the second file.
+    let pack = |name| {
+        susz::pack::pack_to_vec(
+            &format!("tests/adv/{name}.ndjson"),
+            &susz::pack::Options { threads: 1 },
+        )
+        .unwrap()
+        .0
+    };
+    let good = pack("good_natop_real_mul");
+    let changed = pack("bad_natop_real_mul_fake_helper");
+    let sp = tmp("nat.susz");
+    let k = tmp("nat.kompot");
+    std::fs::write(&sp, &good).unwrap();
+    let (rc, out, err) = run(&["--brew", &k, &sp, "1"]);
+    assert_eq!(rc, 0, "{out}{err}");
+    let brewed = susz::kompot::Kompot::read(&std::fs::read(&k).unwrap()).unwrap();
+    for (bytes, same) in [(&good, true), (&changed, false)] {
+        let (carried, _) = susz::carry::carry(&good, &brewed, bytes, 1).unwrap();
+        assert_eq!(
+            *carried.outcomes.last().unwrap() == susz::kompot::Outcome::Carried,
+            same,
+            "native consumer, same file = {same}"
+        );
+        std::fs::write(&sp, bytes).unwrap();
+        std::fs::write(&k, carried.to_bytes()).unwrap();
+        // Audit the entire unchanged trace and exercise the unsampled
+        // cache on the changed file.
+        let sample = if same { "10000" } else { "0" };
+        let (rc, out, err) = run(&["--drink", &k, "--kompot-sample", sample, &sp, "1"]);
+        assert_eq!(rc, i32::from(!same), "{out}{err}");
+        if !same {
+            assert!(out.contains("rejected: natopProbe:"), "{out}{err}");
+        }
+    }
+    for f in [sp, k] {
+        std::fs::remove_file(f).unwrap();
+    }
+}
