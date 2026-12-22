@@ -12451,13 +12451,20 @@ struct Args {
 /// workers: one worker given the whole M2 cluster (32 MiB) lost 3-6% at
 /// w1, and the L3 share of a Zen5 worker (8-32 MiB) is where 8 MiB lost.
 const SESSION_L2: usize = 2;
+/// And never under this: 256 KiB of L2 over two hardware threads
+/// (Skylake, Broadwell) gave 256 KiB, a session ended every few
+/// declarations, and the next declaration of its kind found nothing kept.
+/// It is what the rule gives a Zen5 core; every Apple P core gets more. On
+/// a Broadwell Xeon mathlib w4 is 3.4% faster than at 256 KiB with 1 MiB,
+/// 5.1% with 2 MiB, 5.4-5.7% with 4 and 8 MiB.
+const SESSION_MIN: usize = 2 << 20;
 #[cfg(feature = "cnt")]
 fn sh_persist() -> bool {
     static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("SK_SHP").is_ok())
 }
-/// The session's room: SESSION_L2 times the L2 of one core, or
-/// SK_SESSION_MIB (feature `knobs`)
+/// The session's room: SESSION_L2 times the L2 of one core and at least
+/// SESSION_MIN, or SK_SESSION_MIB (feature `knobs`)
 fn session_bytes() -> usize {
     if KNOBS {
         static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -12466,7 +12473,7 @@ fn session_bytes() -> usize {
         }
     }
     let (l2, per, _) = l2_info();
-    SESSION_L2 * (l2 / per.max(1)) as usize
+    (SESSION_L2 * (l2 / per.max(1)) as usize).max(SESSION_MIN)
 }
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
 /// many variables, found within this many nodes

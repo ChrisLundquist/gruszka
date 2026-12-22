@@ -169,7 +169,9 @@ session meets it again. A session ends, and all of this is emptied at once,
 in these cases:
 
 - its tables pass twice the L2 of one core (`SESSION_L2`):
-  8 MiB on an M2 Max (16 MiB per 4 P cores), 2 MiB on Zen5 (1 MiB L2 per core);
+  8 MiB on an M2 Max (16 MiB per 4 P cores), 2 MiB on Zen5 (1 MiB L2 per core),
+  and never less than 2 MiB (`SESSION_MIN`: a 256 KiB L2 shared by two
+  hardware threads would give 256 KiB);
 - the next declaration is not strictly later in file order than the last
   one checked in the session (`d <= sess_last`), for example when namespace
   order goes back or a worker takes part of another worker's range;
