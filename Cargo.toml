@@ -1,6 +1,6 @@
 [package]
 name = "gruszka"
-version = "0.3.8"
+version = "0.4.0"
 edition = "2024"
 description = "A Lean 4 kernel: normalization by evaluation over Susz exports"
 license = "MIT OR Apache-2.0"
@@ -12,8 +12,8 @@ exclude = ["data/", "tests/", "target-knobs/", "arena-draft/", "STATUS.md"]
 
 [dependencies]
 # Kompot (susz::kompot, susz::allow) is in susz from 0.6.0
-# byte array literals and letE.nondep: susz main until 0.8 is released
-susz = { git = "https://github.com/jasisz/susz", rev = "f5e6399863491e71e132b390b25ef0a4a848c4db", features = ["mmap"] }
+# byte array literals and letE.nondep are in susz from 0.8.0
+susz = { version = "0.8.0", features = ["mmap"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"

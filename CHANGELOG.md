@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.4.0
+
+Gruszka no longer trusts the file's prelude for Nat arithmetic, reads Lean
+4.38's byte array literals, and tells nested occurrences apart as Lean does.
+
+Many of the speedups come from Chris Lundquist
+([@ChrisLundquist](https://github.com/ChrisLundquist)): thanks for PRs
+#25-#29, #32, #35, #38-#40 and #42-#45, and for #30 and #31, which led to #41.
+
+- **Nat arithmetic is validated.** Each of the 14 Nat operations is computed
+  natively only after its definition in the file is checked, once per file,
+  against the operation's recursion equations. A definition that fails is
+  unfolded like any other. All 26 `bad-prelude` tests of the Arena are now
+  rejected (15 before).
+- **Byte array literals** ([lean4#16917](https://github.com/leanprover/lean4/pull/16917)):
+  native `ByteArray.size` and `ByteArray.getAsNat!`, validated the same way.
+- **Nested inductive types.** Two nested occurrences share an auxiliary type
+  only when binder names, binder info and a `let`'s `nondep` flag agree.
+  Five invalid blocks in the new vectors were accepted and five valid ones
+  rejected before. No proof of `False` from any of these is known.
+- **A stall fixed:** at random, one GRH declaration could do the same work
+  twice over and over (GRH compact 7 s, sometimes 127 s).
+- The file is read with susz 0.8, which keeps `nondep`. Files packed by
+  earlier versions still read.
+
+A neutral application of two arguments is first looked for right after its
+younger argument, without touching the spine table (#45), and a word of a
+shifted Nat literal is read without the shifted copy (#44). Together, on AWS r8a.4xlarge with 4 workers, against main just
+before them:
+
+| Corpus | Wall | Cycles | Peak memory |
+| :--- | ---: | ---: | ---: |
+| CFSG totalC | -46.1% | -46.1% | -23.5% |
+| CFSG MatCert | -22.5% | -22.6% | -3.1% |
+| CFSG j3syl | -19.2% | -19.5% | -7.4% |
+
+Mathlib, FLT, ERH, GRH and RH stay within 2% there.
+
+The whole CFSG export (5437cdc, 39.7 M declarations) is accepted in 1:07:34
+with 64 workers on AWS r7a.16xlarge (0.3.7: 1:11:59) at 204 GiB (213 GiB),
+measured without the last item on nested types. Verdicts unchanged on every
+gate apart from the fixes above (tests/adv 647 vectors, 396 Arena tests,
+--only, parity).
+
 ## 0.3.8
 
 Nested inductive types are checked as Lean checks them. The new Arena
