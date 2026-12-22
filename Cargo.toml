@@ -12,8 +12,8 @@ exclude = ["data/", "tests/", "target-knobs/", "arena-draft/", "STATUS.md"]
 
 [dependencies]
 # Kompot (susz::kompot, susz::allow) is in susz from 0.6.0
-# byte array literals: susz main until 0.8 is released
-susz = { git = "https://github.com/jasisz/susz", rev = "aef1e7bf7e7445c2d23ccfc7fcb9763ffafc9e99", features = ["mmap"] }
+# byte array literals and letE.nondep: susz main until 0.8 is released
+susz = { git = "https://github.com/jasisz/susz", rev = "f5e6399863491e71e132b390b25ef0a4a848c4db", features = ["mmap"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"
