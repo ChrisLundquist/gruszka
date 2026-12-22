@@ -700,12 +700,11 @@ pub(crate) fn nat_ident_on() -> bool {
     static I: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *I.get_or_init(|| std::env::var("SK_NAT_IDENT").is_ok_and(|s| s == "1"))
 }
-/// knobs: SK_NAT_BITS=1 turns `nat_bits_of_shift` on (off by default:
-/// LyOm at 4 workers, instructions +1.2% and peak +11% even with the
-/// session's fallback; see docs/architecture.md, milestone 59)
+/// knobs: SK_NAT_BITS=0 turns `land_of_shift` off
+#[inline(always)]
 pub(crate) fn nat_bits_on() -> bool {
     static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("SK_NAT_BITS").is_ok_and(|s| s == "1"))
+    !KNOBS || *B.get_or_init(|| std::env::var("SK_NAT_BITS").map_or(true, |s| s != "0"))
 }
 /// knobs: SK_NAT_CHECK=1 compares each fast Nat path with the plain one
 pub(crate) fn nat_check() -> bool {
@@ -1277,13 +1276,6 @@ pub struct Worker {
     prop_ind: CMap<u32, bool, 27>,
     // context
     pub cur_decl: u32,
-    /// milestone 59: the shifts whose bits were taken without them
-    /// (`nat_bits_of_shift`), and whether one of them was then shifted in
-    /// full to a big literal anyway (a loop's next state: LyOm's tw_checks
-    /// made the copy later, in a region that dropped and redid it): the
-    /// session takes the plain path from then on
-    fused: FxHashSet<V>,
-    fuse_off: bool,
     pub self_vis: u8,
     pub safety: u8,
     /// `stats.known_miss` when the declaration began
@@ -1505,7 +1497,8 @@ pub struct Worker {
     stash_gen: u32,
     stash_p2_vals0: u64,
     gen_top: u32,
-    /// bytes of big Nat literals made in the session (heap of `wlits`)
+    /// bytes of big Nat literals made in the session (heap of `wlits`), the
+    /// copies `land_of_shift` did not make included
     wlit_bytes: usize,
     /// bytes of big Nat literals asked for again and found by content
     /// (`big_map`): work a region did as much as making them (`reg_due`)
@@ -1865,8 +1858,6 @@ impl Worker {
             ll_term_map: Default::default(),
             prop_ind: Default::default(),
             cur_decl: 0,
-            fused: Default::default(),
-            fuse_off: false,
             self_vis: 0,
             safety: 0,
             known_miss0: 0,
@@ -2145,7 +2136,6 @@ impl Worker {
             + mb(&self.nat_map)
             + mb(&self.big_map)
             + mb(&self.prop_ind)
-            + sb(&self.fused)
     }
 
 
@@ -2391,8 +2381,6 @@ impl Worker {
     /// Ends the session: every table keyed by arena ids is emptied.
     fn new_session(&mut self, d: u32) {
         self.gm = None;
-        self.fused = FxHashSet::default();
-        self.fuse_off = false;
         // milestone 53: rules name level ids, block terms and the session's
         // projections
         self.rl.clear();
@@ -5377,69 +5365,51 @@ impl Worker {
         r
     }
 
-    /// Milestone 59: `Nat.land (Nat.shiftRight x k) (2^w - 1)` (op 8) and
-    /// `Nat.mod (Nat.shiftRight x k) 2^w` (op 4), the shift unforced (an
-    /// application of the kernel's shiftRight row), on literals `x`, `k`:
-    /// bits `k .. k + w` of `x` straight from its digits, without `x >>> k`
-    /// (a copy of the whole number). The operands are worked out in the
-    /// plain path's order (the shift's, then the mask's); anything else is
-    /// the plain path's.
-    fn nat_bits_of_shift(&mut self, op: usize, a0: V, b0: V) -> R<Option<V>> {
+    /// `Nat.land` of `s`, an application of the kernel's shiftRight row not
+    /// worked out yet, and `mask`, on literals `x >>> k` and a mask of one
+    /// word: the word of `x` at bit `k` under the mask, read in place where
+    /// the plain path fills a copy of all of `x` past `k`, looks it up by
+    /// content and drops it (CFSG's certificates read packed tables so).
+    /// Only for a copy past one word; anything else is the plain path's,
+    /// which finds the operands worked out here in their memos, in its order.
+    ///
+    /// The copy not made still counts as made (`wlit_bytes`): the bytes of
+    /// big literals decide when regions open, checkpoint and roll back, and
+    /// those rollbacks give back the values made along the way too (without
+    /// the count, milestone 59, peaks rose 10-22%). A rollback puts
+    /// `wlit_bytes` back to its mark (`reg_cut`), so the count goes where
+    /// the copy would have; the session's end drops the rest.
+    fn land_of_shift(&mut self, s: V, mask: V) -> R<Option<V>> {
         const SHIFT_RIGHT: u8 = 13; // 1 + index of shiftRight in NAT_OPS
-        if self.fuse_off {
-            return Ok(None);
-        }
-        let p = self.force(a0)?;
+        let p = self.force(s)?;
         let Some((row, _, sp)) = self.const_head(p) else { return Ok(None) };
-        if sp == EMPTY || self.env.nat_op(&self.tr, row) != SHIFT_RIGHT {
+        if sp == EMPTY || self.memo_at(p).whnf != NONE || self.env.nat_op(&self.tr, row) != SHIFT_RIGHT {
             return Ok(None);
         }
-        let Some(sa) = self.app_args(sp) else { return Ok(None) };
-        if sa.len() != 2 {
+        let Some(&[x, k]) = self.app_args(sp) else { return Ok(None) };
+        let x = self.whnf(x)?;
+        if !self.nat_ref(x).is_some_and(|n| n.bits() > 64) {
             return Ok(None);
         }
-        let (s0, s1) = (sa[0], sa[1]);
-        let x = self.whnf(s0)?;
-        if self.nat_ref(x).is_none() {
+        let k = self.whnf(k)?;
+        if self.nat_ref(k).is_none() {
             return Ok(None);
         }
-        let kv = self.whnf(s1)?;
-        let Some(k) = self.nat_ref(kv).and_then(|k| k.to_u64()) else { return Ok(None) };
-        let m = self.whnf(b0)?;
-        let Some(mv) = self.nat_ref(m) else { return Ok(None) };
-        let w = if op == 8 {
-            let w = mv.trailing_ones();
-            if w != mv.bits() {
-                return Ok(None);
-            }
-            w
-        } else {
-            match mv.trailing_zeros() {
-                Some(t) if t + 1 == mv.bits() => t,
-                _ => return Ok(None),
-            }
-        };
-        let r = ground::nat_bits(self.nat_ref(x).unwrap(), k, w);
-        self.fused.insert(p);
-        #[cfg(feature = "cnt")]
-        if super::natcnt::on() {
-            let memo = self.memo_at(p).whnf != NONE;
-            super::natcnt::TL.with(|t| {
-                let mut t = t.borrow_mut();
-                t.fz[0] += 1;
-                t.fz[1] += memo as u64;
-                t.fused.insert(p);
-            });
-        }
+        let m = self.whnf(mask)?;
+        let (Some(n), Some(k), Some(m)) = (self.nat_ref(x), self.nat_ref(k), self.nat_ref(m)) else { return Ok(None) };
+        let Some((r, bytes)) = ground::word_of_shift(n, k, m) else { return Ok(None) };
+        let r = BigUint::from(r);
         if KNOBS && nat_check() {
-            let xs = self.nat_ref(x).unwrap() >> k as usize;
-            let Ok(ground::NatR::N(e)) = ground::nat_fold(op, &xs, self.nat_ref(m).unwrap()) else { panic!("SK_NAT_CHECK: nat_bits") };
-            assert!(r == e, "SK_NAT_CHECK: nat_bits");
+            assert!(r == (n >> k.to_u64().unwrap() as usize) & m, "SK_NAT_CHECK: land_of_shift");
         }
+        self.wlit_bytes += bytes;
+        #[cfg(feature = "cnt")]
+        super::natcnt::TL.with(|t| t.borrow_mut().words += 1);
         Ok(Some(self.mk_nat(r)?))
     }
 
     fn reduce_nat(&mut self, v: V) -> R<Option<V>> {
+        const LAND: usize = 8; // in NAT_OPS
         let Some((row, _, spine)) = self.const_head(v) else { return Ok(None) };
         if spine == EMPTY || self.env.nat_op(&self.tr, row) == 0 {
             return Ok(None);
@@ -5476,11 +5446,10 @@ impl Worker {
         } else {
             false
         };
-        // milestone 59: bits of a shifted literal, from its digits
-        if (op == 4 || op == 8)
-            && KNOBS
+        // a mask of one word over a shift not worked out yet
+        if op == LAND
             && nat_bits_on()
-            && let Some(r) = self.nat_bits_of_shift(op, args[0], args[1])?
+            && let Some(r) = self.land_of_shift(args[0], args[1])?
         {
             return Ok(Some(r));
         }
@@ -5510,23 +5479,16 @@ impl Worker {
         if self.nat_ref(a).is_none() {
             return Ok(None);
         }
+        if op == LAND
+            && nat_bits_on()
+            && let Some(r) = self.land_of_shift(args[1], a)?
+        {
+            return Ok(Some(r));
+        }
         let b = self.whnf(args[1])?;
         // milestone 37: the operands are read in place (they were cloned:
         // two copies of up to tens of KB per operation on CFSG's bit-sliced
         // tables)
-        // milestone 59: a fused shift made in full after all, to a big
-        // literal (the copy fusion was there to avoid): the session takes
-        // the plain path from now on
-        if KNOBS
-            && op == 12
-            && !self.fused.is_empty()
-            && self.fused.contains(&v)
-            && let (Some(x), Some(k)) = (self.nat_ref(a), self.nat_ref(b))
-            && k.to_u64().is_some_and(|k| x.bits().saturating_sub(k) > 64)
-        {
-            self.fuse_off = true;
-            self.fused = FxHashSet::default();
-        }
         let (Some(x), Some(y)) = (self.nat_ref(a), self.nat_ref(b)) else { return Ok(None) };
         // milestone 59: an operand that is the result, as it is (a literal:
         // `Nat.zero` would come back as itself, not as the literal 0)
@@ -5548,12 +5510,8 @@ impl Worker {
             let bytes = x.bits() / 8;
             super::natcnt::TL.with(|t| {
                 let mut t = t.borrow_mut();
-                t.fz[2] += 1;
-                t.fz[3] += bytes;
-                if t.fused.contains(&v) {
-                    t.fz[4] += 1;
-                    t.fz[5] += bytes;
-                }
+                t.shifts.0 += 1;
+                t.shifts.1 += bytes;
             });
         }
         let r = match ground::nat_fold(op, x, y) {
@@ -12699,6 +12657,44 @@ mod nat_tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn word_of_shift_matches() {
+        let check = |x: &BigUint, k: &BigUint, m: &BigUint| {
+            // the plain path: a count past 64 bits leaves nothing
+            let copy = k.to_u64().map_or(BigUint::zero(), |k| x >> k as usize);
+            let got = ground::word_of_shift(x, k, m);
+            // taken exactly when the copy is past one word and the mask is not
+            assert_eq!(got.is_some(), copy.bits() > 64 && m.bits() <= 64, "x {x:x} k {k} m {m:x}");
+            if let Some((r, bytes)) = got {
+                assert_eq!(BigUint::from(r), &copy & m, "x {x:x} k {k} m {m:x}");
+                assert_eq!(bytes, (copy.bits() / 8) as usize);
+            }
+        };
+        let n = |x: u64| BigUint::from(x);
+        let big = |i: usize| BigUint::one() << i;
+        let mut rnd = random_words(0x5817_f7ed_3a5c_0001);
+        for digits in [0, 1, 2, 3, 151] {
+            for top in [1, 1 << 63, u64::MAX] {
+                let mut d: Vec<u64> = (0..digits).map(|_| rnd()).collect();
+                if let Some(t) = d.last_mut() {
+                    *t = top;
+                }
+                let x = BigUint::from_u64_digits(&d);
+                let l = x.bits();
+                let counts = [0, 1, 63, 64, 65, l.saturating_sub(66), l.saturating_sub(65), l.saturating_sub(64), l.saturating_sub(63), l, l + 1, l + 64, u32::MAX as u64 + 1, u64::MAX];
+                for k in counts.iter().map(|&k| n(k)).chain([big(64), big(64) + 1u32, big(200)]) {
+                    for m in [n(0), n(1), n(127), n(1 << 63), n(u64::MAX), big(64), big(64) + 1u32, big(300) - 1u32] {
+                        check(&x, &k, &m);
+                    }
+                }
+            }
+        }
+        for _ in 0..5000 {
+            let digits = rnd() % 160;
+            let x = BigUint::from_u64_digits(&(0..digits).map(|_| if rnd() % 4 == 0 { 0 } else { rnd() }).collect::<Vec<_>>());
+            check(&x, &n(rnd() % (64 * digits + 130)), &n(rnd() >> (rnd() % 64)));
         }
     }
     #[test]

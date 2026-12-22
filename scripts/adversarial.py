@@ -1796,3 +1796,45 @@ def string_prelude(nil_needs_false):
 string_prelude(True).save(f"{out}/bad_string_literal_list_nil_needs_false.ndjson")
 string_prelude(False).save(f"{out}/good_string_literal_expansion.ndjson")
 print("string literal vectors written")
+# ---- a word of a shifted wide number: the kernel reads `(x >>> k) &&& mask`
+# in place, without the copy `x >>> k` (land_of_shift), when the copy is past
+# one word and the mask is not. good: words across a digit, at a digit, the
+# last ones, counts at the length and past it and past 64 bits, masks of no
+# bit, 64 bits and more, holes in the mask, the mask on either side, and the
+# whole shift asked for after a word of it. bad: a wrong bit from the next
+# digit (the mask on the right, on the left), a count and a mask that agree
+# with a true statement in their low 64 bits only.
+def shift_mask(cases, path):
+    w, cN = issue5_nat_base()
+    a = w.name("a"); b = w.name("b"); h = w.name("h")
+    ty = w.pi(a, cN, w.pi(b, cN, cN)); body = w.lam(a, cN, w.lam(b, cN, w.bvar(1)))
+    op = {}
+    for nm in ("shiftRight", "land"):
+        c = w.name(nm, pre=1); w.defn(c, ty, body, h={"regular": 1}); op[nm] = w.const(c)
+    Q = w.name("Q"); w.axiom(Q, w.pi(a, cN, w.sort(0))); cQ = w.const(Q)
+    lit = lambda n: w.ex(natVal=str(n))
+    # the table by its name: the operand is worked out, not written as a literal
+    T = w.name("table"); w.defn(T, cN, lit(shift_x), h={"regular": 1}); cT = w.const(T)
+    shr = lambda k: w.app(w.app(op["shiftRight"], cT), lit(k))
+    for i, (k, m, left, v) in enumerate(cases):
+        t = shr(k)
+        if m is not None:
+            t = w.app(w.app(op["land"], lit(m) if left else t), t if left else lit(m))
+        lhs = w.app(cQ, t)
+        w.thm(w.name(f"t{i}"), w.pi(h, lhs, w.app(cQ, lit(v))), w.lam(h, lhs, w.bvar(0)))
+    w.save(path)
+shift_x = 3 ** 6057  # 9601 bits, 151 digits
+shift_good = [(k, m, left, (shift_x >> k) & m) for left in (False, True) for k, m in (
+    (0, 127), (1, 1), (61, 127), (64, 255), (4541, 127), (4543, 2**64 - 1), (4480, 2**64 - 1), (4541, 0xA5A5),
+    (9536, 2**64 - 1), (9537, 2**64 - 1), (9600, 3), (9601, 3), (20000, 3), (61, 0),
+    (61, 2**64 + 127), (61, 2**200 - 2**100))]
+shift_good += [(k, m, left, 0) for left in (False, True) for k, m in ((2**64, 1), (2**64 + 61, 127), (2**70 + 61, 127))]
+shift_good += [(4541, None, False, shift_x >> 4541), (4541, 127, False, (shift_x >> 4541) & 127), (64, 7, True, (shift_x >> 64) & 7)]
+shift_mask(shift_good, f"{out}/good_nat_shift_mask.ndjson")
+for left, nm in ((False, "bit"), (True, "bit_mask_first")):
+    shift_mask([(4541, 127, left, ((shift_x >> 4541) & 127) ^ 32)], f"{out}/bad_nat_shift_mask_{nm}.ndjson")
+shift_mask([(2**64 + 61, 127, False, (shift_x >> 61) & 127)], f"{out}/bad_nat_shift_mask_count.ndjson")
+wide_mask = next(k for k in range(61, 9000) if shift_x >> (k + 64) & 1)
+shift_mask([(wide_mask, 2**64 + 127, False, (shift_x >> wide_mask) & 127)], f"{out}/bad_nat_shift_mask_wide.ndjson")
+assert (shift_x >> 61) & 127 and shift_x.bit_length() == 9601
+print("shift and mask vectors written")

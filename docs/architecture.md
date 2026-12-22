@@ -387,27 +387,39 @@ c0f -0.7%, peaks equal). A scalar product on a copy (`clone() * d`) was
 tried first: its carry digit doubled the copy's buffer (run349 peak
 +5%).
 
-Measured and kept off (knobs, both checked by `SK_NAT_CHECK=1`):
+Measured and kept off (a knob, checked by `SK_NAT_CHECK=1`):
 
 - `SK_NAT_IDENT=1`: an operation whose result is an operand returns
   that operand's value (`x + 0`, `x * 1`, `x % y` with `x < y`, ...; not
   `x <<< 0`, which Lean's size estimate may refuse), in the ground
   machine too. The checks cost more than the copies saved: run349
   +0.8%, c0f +1.3% against the product alone.
-- `SK_NAT_BITS=1`: `Nat.land (x >>> k) (2^w - 1)` and `Nat.mod (x >>> k)
-  2^w` on an unforced shift, as bits `k .. k + w` of `x` read from its
-  digits, without the shifted copy. c0f -31% instructions and run349
-  -12.5%, but the copies it saved were what opened regions (64 MiB of
-  big literals): the values kept instead raised peaks 10-22%. Counting
-  value records and spine words in that bound brought the peaks back
-  (c0f 147 MB, run349 -19%) at a third of run349's gain, and without
-  the fusion it cost run349 +9.6%. On LyOm the fusion lost: its loops
-  take the bits of `x >>> k` and then shift `x` by `k` for the next
-  step (398 K of 511 K fusions), and the full copy came later in a
-  region that dropped and redid it (tw_checks 37.7 -> 65.6 G). A session
-  that sees a fused shift made in full to a big literal falls back to
-  the plain path; that fixes one worker (LyOm w1 -3.7%, peak +2.4%) but
-  not four (+1.2%, peak +11%).
+
+**A word of a shifted number.** CFSG's certificates read packed tables of
+about 1.2 KB as `(x >>> k) &&& mask`. The plain path fills a copy of `x`
+past bit `k`, looks it up by content and drops it after one `land`. When
+the shift is not worked out yet, the copy would be past one word and the
+mask (on either side) is not, `land_of_shift` reads the word from the
+digits of `x`. It runs only for the rows `nat_op` answers for, on the
+operands the plain path works out, in its order. The shift's own memo stays
+empty, so a later reader of the whole number makes it as before.
+
+Milestone 59 had tried this (c0f -31% instructions, run349 -12.5%) and kept
+it off: the copies it saved were what opened regions (64 MiB of big
+literals), and the values kept instead raised peaks 10-22%. So the copy not
+made still counts in `wlit_bytes`, with the bytes `mk_nat` would have
+counted. Regions open, checkpoint and roll back as with the copies, or
+sooner: a copy that `mk_nat` would have found again by content counts too.
+A rollback sets `wlit_bytes` to its value when the region opened. Every
+literal made since is dead, one the result reaches is counted again when it
+is made again, and the counts of copies not made go where the copies would
+have gone. The session's end drops the rest.
+
+Masks of several words are left to the plain path: LyOm's loops take 17 to
+64 words of `x >>> k` and then shift `x` by `k` for the next step, so the
+copy is made anyway (milestone 59: later, in a region that dropped and
+redid it, tw_checks 37.7 -> 65.6 G). `SK_NAT_BITS=0` in a `knobs` build
+turns the path off, `SK_NAT_CHECK=1` compares it with the library.
 
 **Remainders of packed integers.** For `x % 2^t`, read the low `t`
 bits. For a divisor `(2^k - 1) * 2^t`, keep those same low bits and
