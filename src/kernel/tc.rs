@@ -3949,6 +3949,21 @@ impl Worker {
         self.vdepth_to(d0);
     }
 
+    /// A binder that opens with `x` while `vs` are being compared or walked:
+    /// none of them mentions `x`, or it was released while still in use and
+    /// two binders would share it (Arena `bugs/binder-local-reuse`).
+    #[inline(always)]
+    fn assert_unused(&mut self, _x: V, _vs: &[V]) {
+        #[cfg(debug_assertions)]
+        {
+            let Val::Neu { head: Head::FVar(i), .. } = self.val(_x) else { unreachable!() };
+            for &v in _vs {
+                let mut fuel = 4096;
+                assert_ne!(self.mentions_fv(v, i, &mut fuel), Some(true), "a variable released while still in use");
+            }
+        }
+    }
+
     fn set_busy(&mut self, x: V, b: bool) {
         if !b {
             self.var_next = (NONE, 0);
@@ -6634,25 +6649,31 @@ impl Worker {
     /// `Fail` carries its local context instead).
     fn trampoline<T>(&mut self, whnf_level: bool, mut root: impl FnMut(&mut Self) -> R<T>) -> R<T> {
         let (a0, d0) = (self.argstack.len(), self.vdepth);
-        let mut pend: Vec<Job> = Vec::new();
+        // each job with the variables held for it
+        let mut pend: Vec<(Job, Vec<u32>)> = Vec::new();
         loop {
             let r = match pend.last() {
                 None => root(self).map(Some),
-                Some(&Job::Whnf(x)) => self.whnf_job(x).map(|_| None),
-                Some(&Job::Infer(t, ls, c)) => self.infer(t, EMPTY, ls, c).map(|_| None),
-                Some(&Job::Eq(a, b)) => self.defeq(a, b).map(|_| None),
+                Some(&(Job::Whnf(x), _)) => self.whnf_job(x).map(|_| None),
+                Some(&(Job::Infer(t, ls, c), _)) => self.infer(t, EMPTY, ls, c).map(|_| None),
+                Some(&(Job::Eq(a, b), _)) => self.defeq(a, b).map(|_| None),
             };
             match r {
                 Ok(Some(x)) => return Ok(x),
                 Ok(None) => {
-                    pend.pop();
+                    let (_, held) = pend.pop().unwrap();
+                    self.release_held(&held);
                     continue;
                 }
                 Err(Stop::Deep) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.release_all_held(&pend);
+                    return Err(e);
+                }
             }
             let j = self.deep_job;
             if whnf_level && !matches!(j, Job::Whnf(_)) {
+                self.release_all_held(&pend);
                 return Err(Stop::Deep);
             }
             // the frames between were unwound: their stacks too
@@ -6677,7 +6698,41 @@ impl Worker {
             if pend.len() >= DEEP_PEND_CAP {
                 return decline("recursion too deep (hand-ups)");
             }
-            pend.push(j);
+            let held = self.hold_vars(j);
+            pend.push((j, held));
+        }
+    }
+    /// The binders between the outermost whnf and a job handed up to it are
+    /// closed by the unwinding, but the job's value can still mention their
+    /// variables. While it is worked out no binder may open with one of
+    /// them, so every variable not in scope is held until the job is done.
+    fn hold_vars(&mut self, j: Job) -> Vec<u32> {
+        let Job::Whnf(x) = j else { return Vec::new() };
+        if !self.has_fvar(x) {
+            return Vec::new();
+        }
+        let mut held = Vec::new();
+        for (i, b) in self.fv_busy.iter_mut().enumerate() {
+            if !std::mem::replace(b, true) {
+                held.push(i as u32);
+            }
+        }
+        held
+    }
+    fn release_held(&mut self, held: &[u32]) {
+        if held.is_empty() {
+            return;
+        }
+        self.var_next = (NONE, 0);
+        for &i in held {
+            if let Some(b) = self.fv_busy.get_mut(i as usize) {
+                *b = false;
+            }
+        }
+    }
+    fn release_all_held(&mut self, pend: &[(Job, Vec<u32>)]) {
+        for (_, held) in pend {
+            self.release_held(held);
         }
     }
 
@@ -7964,11 +8019,18 @@ impl Worker {
                     self.kb_tele = t;
                     self.kb_env = e;
                 }
-                let s = self.infer(b, e, ls, check);
+                // The body's type is reduced to a sort before its variables
+                // are released: the reduction can open a binder (rule K
+                // compares terms), and a released variable would then stand
+                // for two binders.
+                let s = match self.infer(b, e, ls, check) {
+                    Ok(s) => self.sort_of(s, "Pi body"),
+                    Err(e) => Err(e),
+                };
                 for (j, &x) in xs.iter().enumerate().rev() {
                     self.close_var(x, d0 + j as u32);
                 }
-                let mut r = self.sort_of(s?, "Pi body")?;
+                let mut r = s?;
                 for &u in us.iter().rev() {
                     r = self.lv.imax(u, r);
                 }
@@ -8437,13 +8499,13 @@ impl Worker {
                 };
                 let e = self.push_env(x, env);
                 let bt = self.infer(self.tb(term), e, ls, false);
-                let bs = match bt {
-                    Ok(bt) => self.infer_val(bt),
+                // as for a Pi in `infer`: the sort is found while `x` is in scope
+                let l2 = match bt.and_then(|bt| self.infer_val(bt)) {
+                    Ok(bs) => self.sort_of(bs, "body type"),
                     Err(e) => Err(e),
                 };
                 self.close_var(x, d0);
-                let bs = bs?;
-                let l2 = self.sort_of(bs, "body type")?;
+                let l2 = l2?;
                 let l = self.lv.imax(l1, l2);
                 self.intern(Val::Sort(l))?
             }
@@ -9278,6 +9340,7 @@ impl Worker {
             Some(x) => x,
             None => self.open_var(da)?,
         };
+        self.assert_unused(x, &[a, b]);
         let r = (|| {
             let ba = self.bind_body(a, x)?;
             let bb = self.bind_body(b, x)?;
@@ -11539,6 +11602,7 @@ impl Worker {
         }
         let d0 = self.vdepth;
         let x = self.open_var(da)?;
+        self.assert_unused(x, &[a, b]);
         let r = (|| {
             let ba = self.bind_body(a, x)?;
             let bb = self.apply(b, x)?;
@@ -11643,6 +11707,7 @@ impl Worker {
         }
         let d0 = self.vdepth;
         let x = self.open_var(db)?;
+        self.assert_unused(x, &[a, b]);
         let r = (|| {
             let ax = self.apply(a, x)?;
             let bx = self.apply(b, x)?;
@@ -11724,6 +11789,7 @@ impl Worker {
             let d = self.bind_dom(t)?;
             let d0 = self.vdepth;
             let x = self.open_var(d)?;
+            self.assert_unused(x, &[t]);
             let r = (|| {
                 let body = self.bind_body(t, x)?;
                 self.unit_like_type(body, memo)
@@ -11764,6 +11830,7 @@ impl Worker {
         }
         let d0 = self.vdepth;
         let x = self.open_var(d)?;
+        self.assert_unused(x, &[ct]);
         let r = (|| {
             let rest = self.bind_body(ct, x)?;
             self.fields_unit_like(rest, memo)

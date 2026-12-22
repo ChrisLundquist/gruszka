@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.1
+
+Soundness fix, please update: 0.4.0 and 0.3.8 accept proofs of `False`
+without axioms. Found by [@lsb](https://github.com/lsb) (Arena
+[#541](https://github.com/leanprover/lean-kernel-arena/pull/541)), thank you!
+
+Binders of one type that are never open together share a variable. In three
+places the variable was released while a type or value that mentions it was
+still to be reduced. If that reduction opened a binder (rule K compares
+terms), both binders had one variable, so `fun _ => x` was found equal to
+`fun y => y`.
+
+- The type of a Pi's body, and of a function type's body when only its sort
+  is asked for, is reduced to a sort before the variable is released (both
+  found by lsb).
+- A reduction nested past 8192 others is put off until the ones around it
+  are unwound, their binders released. No binder now opens with an existing
+  variable while it is worked out.
+- Debug builds assert that a variable a binder opens with does not occur in
+  what is being compared.
+
 ## 0.4.0
 
 Gruszka no longer trusts the file's prelude for Nat arithmetic, reads Lean
