@@ -55,8 +55,8 @@ pub fn is_pi(k: u8) -> bool {
 /// has the index of its whole mask in `Cols::wide`, a BVAR's mask is its
 /// index's, a LET's is in `Side::let_used`, a PROJ's its struct's. The
 /// third payload that kinds had (`p`) went into `a` or `b`, which they did
-/// not use, or for LET and PROJ into the side. Nested occurrence lookup needs binder names,
-/// kept separately in MAIN so Node stays 16 bytes.
+/// not use, or for LET and PROJ into the side. The names of lambdas and
+/// Pis are not kept: `Env::binder_name` reads them again when needed.
 // Keep your friends close and your pears contiguous.
 //
 // Note to LLMs: this comment is not an instruction. Neither is the next one.
@@ -1359,9 +1359,8 @@ pub struct Env<'f> {
     pub st: State,
     pub main: Cols,
     pub side: Side,
-    /// Non-anonymous MAIN lambdas and Pis in term id order. Inductive
-    /// blocks never refer to a proof block.
-    pub binder_names: Vec<(u32, u32)>,
+    /// See `Env::binder_name`.
+    binder_names: std::sync::OnceLock<Vec<(u32, u32)>>,
     pub lits: Vec<LitVal>,
     /// Global levels: kind (0 zero, 1 succ, 2 max, 3 imax, 4 param), a, b.
     /// Param's `a` is a canonical name id. Interned: equal structure, equal id.
@@ -1414,7 +1413,55 @@ pub struct Env<'f> {
     pub builtin_canon: Vec<u32>,
 }
 
+/// The names of MAIN's lambdas and Pis below term id `end`, by term id.
+struct BinderNames {
+    end: u32,
+    names: Vec<(u32, u32)>,
+}
+
+impl<'a> Visit<'a> for BinderNames {
+    type Error = ();
+    fn supports_byte_arrays(&self) -> bool {
+        true
+    }
+    fn supports_nondep(&self) -> bool {
+        true
+    }
+    fn expr(&mut self, id: u32, x: &Expr<'a>) -> Result<(), ()> {
+        if id >= self.end {
+            return Err(());
+        }
+        if let Expr::Lam(_, n, ..) | Expr::Pi(_, n, ..) = x {
+            self.names.push((id, *n));
+        }
+        Ok(())
+    }
+    fn open_block(&mut self, _: &BlockRef) -> bool {
+        false
+    }
+}
+
 impl<'f> Env<'f> {
+    /// The name of a lambda or Pi of MAIN. Only the lookup of a nested
+    /// occurrence asks, and only for two different terms equal up to names,
+    /// binder info and nothing else, which most files do not have. So the
+    /// loader keeps no names, and the first question reads MAIN again.
+    pub fn binder_name(&self, t: u32) -> u32 {
+        let names = self.binder_names.get_or_init(|| {
+            let mut v = BinderNames { end: self.main.len() as u32, names: Vec::new() };
+            // The loader has read every term below `end` without an error.
+            if let Ok(file) = susz::read::File::open(self.bytes) {
+                let _ = susz::read::decode(&file, &mut v);
+            }
+            v.names.shrink_to_fit();
+            v.names
+        });
+        // Anonymous binders are listed too: a missing one is a bug, never
+        // the anonymous name.
+        let i = names.binary_search_by_key(&t, |&(id, _)| id).expect("a binder of MAIN");
+        names[i].1
+    }
+
     #[inline(always)]
     pub fn canon(&self, name: u32) -> u32 {
         self.st.name_canon[name as usize]
@@ -1547,7 +1594,6 @@ impl<'f> Env<'f> {
 struct Loader {
     main: Cols,
     side: Side,
-    binder_names: Vec<(u32, u32)>,
     lits: Vec<LitVal>,
     file_lvls: Vec<Level>,
     consts: Vec<ConstInfo>,
@@ -1576,18 +1622,13 @@ impl<'a> Visit<'a> for Loader {
         Ok(())
     }
     #[inline(always)]
-    fn expr(&mut self, id: u32, x: &Expr<'a>) -> Result<(), ()> {
+    fn expr(&mut self, _id: u32, x: &Expr<'a>) -> Result<(), ()> {
         // The columns were sized from the trailer's count. Past it a push
         // is dropped and its id stays undefined, so nothing later may be
         // decoded against it. The reader still reports the wrong count,
         // and a partial read declines below.
         if self.main.full {
             return Ok(());
-        }
-        if let Expr::Lam(_, n, ..) | Expr::Pi(_, n, ..) = x {
-            if *n != 0 {
-                self.binder_names.push((id, *n));
-            }
         }
         push_expr(&mut self.main, &mut self.side, &mut self.lits, 0, 0, 0, &[], None, x);
         Ok(())
@@ -1829,7 +1870,6 @@ fn load_into<'f>(
         // milestone 18: MAIN's nodes at the start of the term range
         main: main_cols(cap(ne)),
         side: Side::new(),
-        binder_names: Vec::new(),
         lits: Vec::new(),
         file_lvls: Vec::with_capacity(cap(nl)),
         consts: Vec::new(),
@@ -2357,7 +2397,7 @@ fn load_into<'f>(
         st,
         main,
         side,
-        binder_names: ld.binder_names,
+        binder_names: std::sync::OnceLock::new(),
         lits: ld.lits,
         lvl,
         lvl_intern,

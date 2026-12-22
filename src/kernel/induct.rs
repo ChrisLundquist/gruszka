@@ -646,7 +646,7 @@ impl Worker {
                 if ti.aux {
                     // Identify the auxiliary type before comparing any
                     // exported induction hypothesis with its motive.
-                    if !self.sx_compare(SxEq::Nested, Sx::V(args[i]), Sx::V(ti.pargs[i]))? {
+                    if !self.sx_same(Sx::V(args[i]), Sx::V(ti.pargs[i]))? {
                         continue 'types;
                     }
                 } else {
@@ -811,7 +811,7 @@ impl Worker {
             let pargs = ti.pargs.clone();
             let mut same = true;
             for i in 0..ps.len() {
-                if !self.sx_compare(SxEq::Nested, Sx::V(ps[i]), Sx::V(pargs[i]))? {
+                if !self.sx_same(Sx::V(ps[i]), Sx::V(pargs[i]))? {
                     same = false;
                     break;
                 }
@@ -1597,7 +1597,7 @@ impl Worker {
             let mut same = true;
             // Lean's replace_if_nested compares the parameter syntax exactly.
             for i in 0..ds.len() {
-                if !self.sx_compare(SxEq::Nested, Sx::V(ds[i]), Sx::V(ti.pargs[i]))? {
+                if !self.sx_same(Sx::V(ds[i]), Sx::V(ti.pargs[i]))? {
                     same = false;
                     break;
                 }
@@ -2736,10 +2736,12 @@ impl Worker {
             }
     }
 
-    /// Binder names compare by Lean name, even for duplicate name records.
-    fn binder_name(&self, t: u32) -> u32 {
-        let names = &self.env.binder_names;
-        names.binary_search_by_key(&t, |&(id, _)| id).map_or(0, |i| names[i].1)
+    /// Whether two parameters name the same nested occurrence: exactly
+    /// equal, binder names and infos included. The looser comparison goes
+    /// first, so that the names, which cost a pass over the file, are only
+    /// read for terms that differ in nothing else.
+    fn sx_same(&mut self, x: Sx, y: Sx) -> R<bool> {
+        Ok(self.sx_compare(SxEq::Replay, x, y)? && self.sx_compare(SxEq::Nested, x, y)?)
     }
 
     /// The replay comparison of exported and generated recursor syntax.
@@ -2803,7 +2805,11 @@ impl Worker {
             (Atom::Proj(sa, ia, xa), Atom::Proj(sb, ib, xb)) => sa == sb && ia == ib && self.sx_compare(mode, xa, xb)?,
             (Atom::Bind(ta, ea, la), Atom::Bind(tb, eb, lb)) => {
                 let same = match mode {
-                    SxEq::Nested => self.tk(ta) == self.tk(tb) && self.same_name(self.binder_name(ta), self.binder_name(tb)),
+                    SxEq::Nested => {
+                        ta == tb
+                            || self.tk(ta) == self.tk(tb)
+                                && self.same_name(self.env.binder_name(ta), self.env.binder_name(tb))
+                    }
                     SxEq::Replay => is_pi(self.tk(ta)) == is_pi(self.tk(tb)),
                 };
                 if !same {
