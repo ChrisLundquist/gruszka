@@ -1768,6 +1768,61 @@ fn used_entry_ids_do_not_wrap() {
     assert_eq!(w.uenv_next, u32::MAX);
 }
 
+#[test]
+fn binary_neutrals_find_both_argument_orders_and_forget_cut_slots() {
+    let mut w = rollback_worker();
+    let head = Head::Const(0, LL_EMPTY);
+    let x = w.mk(Val::Sort(ZERO)).unwrap();
+    let px = w.neu(head, EMPTY, &[x]).unwrap();
+    let Val::Neu { spine: prefix, .. } = w.val(px) else { unreachable!() };
+    let y = w.mk(Val::Sort(ZERO)).unwrap();
+    let mark = w.reg_open_marks();
+    let v = w.neu(head, EMPTY, &[y, x]).unwrap();
+    assert_eq!(v, y + 1);
+    assert!(!w.sp.entries().any(|a| a == v));
+    let Val::Neu { spine, .. } = w.val(v) else { unreachable!() };
+    assert_eq!(w.neu(head, spine, &[]).unwrap(), v);
+    let rev = w.neu(head, prefix, &[y]).unwrap();
+    assert_ne!(rev, v);
+    assert_eq!(w.neu(head, EMPTY, &[x, y]).unwrap(), rev);
+    let changed = w.neu(Head::Const(1, LL_EMPTY), EMPTY, &[y, x]).unwrap();
+    assert_ne!(changed, v);
+    let projected = w.neu(head, prefix, &[PROJ_BIT]).unwrap();
+    assert_ne!(projected, v);
+    assert_eq!(w.neu(head, EMPTY, &[x, PROJ_BIT]).unwrap(), projected);
+    // The same slot now has different arguments. A stale value must
+    // neither be returned nor hide the current table entry.
+    w.reg_cut(&mark, vec![], x).unwrap();
+    assert_eq!(w.neu(head, prefix, &[y]).unwrap(), v);
+    assert_eq!(w.neu(head, EMPTY, &[x, y]).unwrap(), v);
+    let other = w.neu(head, EMPTY, &[y, x]).unwrap();
+    assert_ne!(other, v);
+    assert_eq!(w.neu(head, EMPTY, &[y, x]).unwrap(), other);
+
+    // Rebuild or delete the table entries individually, and force
+    // reconstruction of the direct entry. With poisoning, its old
+    // slot remains in bounds but holds a dead marker.
+    for (rebuild, poison) in [(false, false), (true, true)] {
+        w.reg_delall = true;
+        w.reg_rebuild = rebuild;
+        w.reg_poison = poison;
+        w.reg_check = poison;
+        let z = w.mk(Val::Sort(ZERO)).unwrap();
+        let r = w.reg_open_marks();
+        let new = w.neu(head, prefix, &[z]).unwrap();
+        assert_eq!(new, z + 1);
+        let reversed = w.neu(head, EMPTY, &[z, x]).unwrap();
+        assert_ne!(reversed, new);
+        let recipe = w.reg_reach(&r, new, 16).unwrap();
+        let live = w.reg_cut(&r, recipe, new).unwrap();
+        assert_eq!(live, w.neu(head, EMPTY, &[x, z]).unwrap());
+        assert_eq!(live != new, poison);
+        assert_ne!(w.neu(head, EMPTY, &[z, x]).unwrap(), live);
+        assert_eq!(w.neu(head, EMPTY, &[x, y]).unwrap(), v);
+        assert_eq!(w.neu(head, EMPTY, &[y, x]).unwrap(), other);
+    }
+}
+
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
