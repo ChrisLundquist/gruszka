@@ -215,8 +215,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "susz"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53976838770a8605813e7464c83acafec6c0c7713cbcc0a7d31d5b28869b5ad2"
+source = "git+https://github.com/jasisz/susz?rev=aef1e7bf7e7445c2d23ccfc7fcb9763ffafc9e99#aef1e7bf7e7445c2d23ccfc7fcb9763ffafc9e99"
 dependencies = [
  "dashu-int",
  "memmap2",

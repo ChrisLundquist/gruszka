@@ -1,5 +1,5 @@
 //! Semantic admission of the kernel's literal arithmetic shortcuts.
-//! The candidate itself is invisible. Its body runs on fresh variables,
+//! The candidate shortcut is disabled. Its body runs on fresh variables,
 //! with only the rules proved earlier in this file. Failure at any point
 //! leaves an ordinary definition for the usual declaration checks.
 
@@ -34,9 +34,14 @@ pub(crate) fn validate_nat_ops(
                         // malformed helper can diverge. Use the same budget
                         // as other speculative rule derivations, and never
                         // install a rule for an incomplete derivation.
-                        w.attempt(Att::Derive, rules::BUDGET, |w| {
+                        let budget = if op == BYTE_GET as usize - 1 { 1 << 20 } else { rules::BUDGET };
+                        w.attempt(Att::Derive, budget, |w| {
                             w.check_decl(env.consts.decl(row))?;
-                            w.validate_op(row, op)
+                            if op < NAT_OPS.len() {
+                                w.validate_op(row, op)
+                            } else {
+                                w.validate_bytes(row, (op + 1) as u8)
+                            }
                         })
                     }));
                     let ok = matches!(result, Ok(Ok(Some(()))));
@@ -45,8 +50,16 @@ pub(crate) fn validate_nat_ops(
                         trace.recheck |= !covered_by_key(env, keys, row, &trace);
                     }
                     env.finish_nat_op(row, op, ok, trace);
+                    if report && op >= NAT_OPS.len() {
+                        let name = BYTE_OPS[op - NAT_OPS.len()];
+                        if ok {
+                            eprintln!("ByteArray.{name} native");
+                        } else {
+                            eprintln!("ByteArray.{name} unfolded ({result:?})");
+                        }
+                    }
                     if !ok {
-                        if report {
+                        if report && op < NAT_OPS.len() {
                             eprintln!("Nat.{} unfolded ({result:?})", NAT_OPS[op]);
                         }
                         w.after_panic();
@@ -80,7 +93,7 @@ pub(crate) fn validate_nat_ops(
 /// A custom implementation may omit a prerequisite from its syntax
 /// (e.g. inline add). In that case the static fallback cannot cover all
 /// validation reads, so consumers must be rechecked even on a key match.
-fn covered_by_key(env: &Env, keys: &susz::allow::Allow, row: u32, trace: &Trace) -> bool {
+pub(crate) fn covered_by_key(env: &Env, keys: &susz::allow::Allow, row: u32, trace: &Trace) -> bool {
     if trace.uncarryable || !trace.absent.is_empty() {
         return false;
     }
@@ -140,6 +153,59 @@ impl Worker {
     fn equation(&mut self, f: V, args: &[V], rhs: V) -> R<()> {
         let lhs = self.apply_many(f, args)?;
         require!(self.defeq(lhs, rhs)?);
+        Ok(())
+    }
+
+    /// B(l) = ByteArray.mk (Array.mk UInt8 l). No assumption about
+    /// UInt8's representation, or about the names of any accessors.
+    fn validate_bytes(&mut self, row: u32, op: u8) -> R<()> {
+        // The operation has been type-checked at its original position.
+        // Its input may become constructible only later. Start afresh in
+        // that prefix, keeping the trace and the same speculative budget.
+        let of_nat = self.env.known_row(self.env.builtin_canon[UINT8_OF_NAT as usize]);
+        require!(of_nat != NONE);
+        self.sess_end = true;
+        self.reset(self.consts.decl(row).max(self.consts.decl(of_nat)) + 1);
+        let c = self.seq_consts(true).map_err(|_| Stop::Reject)?;
+        let CKind::Defn { value, .. } = self.ci(row).kind else { return Err(Stop::Reject) };
+        let f = self.eval(value.open(&self.tr, row, P_VALUE), EMPTY, 0)?;
+        let l0 = self.ll_intern(&[ZERO]);
+        let byte = self.mk_const(c.elem, LL_EMPTY)?;
+        let list = self.mk_const(c.list, l0)?;
+        let list_ty = self.apply(list, byte)?;
+        let t = self.fresh(list_ty)?;
+        let x = self.fresh(byte)?;
+        let nil = self.mk_const(c.nil, l0)?;
+        let nil = self.apply(nil, byte)?;
+        let cons = self.mk_const(c.cons, l0)?;
+        let xt = self.mk_app(cons, &[byte, x, t])?;
+        let empty = self.wrap_list(c, nil)?;
+        let tail = self.wrap_list(c, t)?;
+        let full = self.wrap_list(c, xt)?;
+        let zero = self.mk_nat(0u32.into())?;
+        if op == BYTE_SIZE {
+            self.equation(f, &[empty], zero)?;
+            let n = self.apply(f, tail)?;
+            let sn = self.nat_succ(n)?;
+            return self.equation(f, &[full], sn);
+        }
+        require!(op == BYTE_GET);
+        let nat = self.nat_type()?;
+        let i = self.fresh(nat)?;
+        let si = self.nat_succ(i)?;
+        self.equation(f, &[empty, i], zero)?;
+        let prev = self.apply_many(f, &[tail, i])?;
+        self.equation(f, &[full, si], prev)?;
+        // Check the head on an arbitrary tail for the *entire* alphabet.
+        // Together with the two equations above this covers all indices.
+        let of_nat = self.mk_const(c.of_nat, LL_EMPTY)?;
+        for b in 0..=u8::MAX {
+            let n = self.mk_nat(b.into())?;
+            let y = self.apply(of_nat, n)?;
+            let yt = self.mk_app(cons, &[byte, y, t])?;
+            let a = self.wrap_list(c, yt)?;
+            self.equation(f, &[a, zero], n)?;
+        }
         Ok(())
     }
 

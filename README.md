@@ -221,7 +221,7 @@ Gruszka implements Lean's type theory, including:
 - Universe polymorphism and definitional equality.
 - Mutual and nested inductive types, with recursors built by Gruszka and
   compared with the export.
-- Quotients, proof irrelevance, and the Nat and String literal extensions.
+- Quotients, proof irrelevance, and the Nat, String and ByteArray literal extensions.
 - The inductive flags of lean4export 3.2 (lean4#16595: impredicative, K,
   projections, eta, large elimination), checked by Lean's new rules and
   then used. An export without them is checked by the old rules; a file
@@ -272,6 +272,19 @@ correct. In that case the ordinary unfolding rules apply, which can be
 much slower. The regular declaration checks still apply to the entire
 file. Set `GRUSZKA_NAT_OPS=1` to print the enabled operations and validation
 time on stderr.
+
+**Byte arrays and strings.** A byte array literal stands for
+`ByteArray.mk (Array.mk [UInt8.ofNat b, ...])`. Gruszka checks the full
+types of the constants in that expansion. Native `ByteArray.size` and
+`ByteArray.getAsNat!` require the defining equations on arbitrary lists.
+The latter must also return each of the 256 byte values at index zero and
+zero on the empty list at every index. Failure leaves ordinary unfolding.
+
+String literals still stand for `String.ofList [Char.ofNat c, ...]`.
+This requires a usable `String.ofList` before the literal, including in
+Lean 4.38 exports. The bytes and the validity proof are read from the
+fields of that real constructor. See [docs/byte-arrays.md](docs/byte-arrays.md)
+for the argument.
 
 ## A few things inside
 

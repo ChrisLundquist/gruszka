@@ -835,15 +835,10 @@ impl Worker {
             let (canon, pred) = match self.lit(i) {
                 LitVal::Nat(n) if n.is_zero() => (1u32, None),
                 LitVal::Nat(n) => (2u32, Some(n - 1u32)),
-                LitVal::Str(s) => {
-                    let s = s.clone();
-                    match self.str_lit_expand(&s)? {
-                        Some(x) => {
-                            w = self.whnf(x)?;
-                            return self.rule_guard_ctor(w, start, len, bind);
-                        }
-                        None => return Ok(None),
-                    }
+                LitVal::Str(_) | LitVal::Bytes(_) => {
+                    let x = self.seq_expand(i)?;
+                    w = self.whnf(x)?;
+                    return self.rule_guard_ctor(w, start, len, bind);
                 }
             };
             if self.kvis(canon) == NONE {

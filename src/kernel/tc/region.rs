@@ -414,6 +414,7 @@ impl Worker {
                         hmix(hmix(hmix(2, n.bits()), lo), hi)
                     }
                     LitVal::Str(st) => hmix(3, st.len() as u64 ^ (i as u64) << 32),
+                    LitVal::Bytes(b) => hmix(13, b.len() as u64 ^ (i as u64) << 32),
                 },
                 Val::Clo { term, env, ls } => hmix(hmix(hmix(4, term as u64), ls as u64), self.ekey(env, fuel)),
                 Val::CloI { term, env, ls } => hmix(hmix(hmix(5, term as u64), ls as u64), self.ekey(env, fuel)),
@@ -1164,10 +1165,10 @@ impl Worker {
             }
         }
         for i in r.wm as usize..self.wlits.len() {
-            if let LitVal::Nat(n) = &self.wlits[i] {
-                if n.to_u64().is_none() {
-                    lit_bytes += (n.bits() / 8) as usize;
-                }
+            match &self.wlits[i] {
+                LitVal::Nat(n) if n.to_u64().is_none() => lit_bytes += (n.bits() / 8) as usize,
+                LitVal::Bytes(b) => lit_bytes += b.len(),
+                _ => {}
             }
         }
         self.wlit_bytes -= lit_bytes.min(self.wlit_bytes);
@@ -1243,9 +1244,12 @@ impl Worker {
                 Rcp::Lit(old, l) => {
                     let n = match l {
                         LitVal::Nat(n) => self.mk_nat(n),
-                        LitVal::Str(s) => {
+                        l @ (LitVal::Str(_) | LitVal::Bytes(_)) => {
                             let i = self.env.lits.len() as u32 + self.wlits.len() as u32;
-                            self.wlits.push(LitVal::Str(s));
+                            if let LitVal::Bytes(b) = &l {
+                                self.wlit_bytes += b.len();
+                            }
+                            self.wlits.push(l);
                             self.intern(Val::Lit(i))
                         }
                     };
