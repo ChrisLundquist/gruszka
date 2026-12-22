@@ -23,6 +23,7 @@ fn check(file: &str, accepted: bool, native: &str) {
 fn equations_on_fresh_variables() {
     check("good_natop_valid_beta_renamed", true, "ble beq add sub div mod xor");
     check("good_natop_real_mul", true, "add mul");
+    check("good_nat_shift_mask", true, "ble beq add sub div mod land shiftRight");
     check("bad_natop_partial_sub", false, "ble beq add");
     for name in ["changed_fuel", "false_guard", "swapped_branch"] {
         check(&format!("bad_natop_{name}"), false, "ble beq add sub");

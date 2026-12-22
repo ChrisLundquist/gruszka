@@ -1138,7 +1138,6 @@ impl Worker {
             }
         }
         // the interned values among the dead ones leave `vmap`
-        let mut lit_bytes = 0usize;
         for d in r.vm..self.vals.len() as u32 {
             // read directly: under SK_REGION_POISON an inner rollback left
             // dead markers here
@@ -1164,14 +1163,11 @@ impl Worker {
                 }
             }
         }
-        for i in r.wm as usize..self.wlits.len() {
-            match &self.wlits[i] {
-                LitVal::Nat(n) if n.to_u64().is_none() => lit_bytes += (n.bits() / 8) as usize,
-                LitVal::Bytes(b) => lit_bytes += b.len(),
-                _ => {}
-            }
-        }
-        self.wlit_bytes -= lit_bytes.min(self.wlit_bytes);
+        // every literal made since the mark is dead (one copied out counts
+        // again when `mk_nat` makes it below), and so would be every copy
+        // that `land_of_shift` counted since and did not make
+        debug_assert!(self.wlit_bytes >= r.lb);
+        self.wlit_bytes = r.lb;
         // milestone 40: the literals the result reaches leave their dead
         // slots (moved, not copied)
         let mut rcp = rcp;
@@ -1757,6 +1753,103 @@ fn last_rollback_epoch_keeps_regions() {
 }
 
 #[test]
+fn shifted_words_count_the_copy_until_the_rollback() {
+    let op = |w: &mut Worker, name: &str, a: V, b: V| {
+        let i = NAT_OPS.iter().position(|&n| n == name).unwrap();
+        let row = w.env.known_row(w.env.known.nat_ops[i]);
+        let f = w.mk_const(row, 0).unwrap();
+        w.mk_app(f, &[a, b]).unwrap()
+    };
+    // One worker makes the shifted copies first, the other reads the words.
+    let (mut made, mut read) = (rollback_worker(), rollback_worker());
+    let mut seed = 0x0dd_ba11_5eed_u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let wide = BigUint::from_u64_digits(&(0..150).map(|_| rnd()).collect::<Vec<_>>());
+    let mut both = |f: &mut dyn FnMut(&mut Worker) -> V| [&mut made, &mut read].map(|w| f(w));
+    let [x, y] = both(&mut |w| w.mk_nat(wide.clone()).unwrap());
+    let [root, r] = both(&mut |w| w.mk_nat(BigUint::zero()).unwrap());
+    assert_eq!((x, root), (y, r));
+    assert_eq!(read.wlit_bytes, made.wlit_bytes);
+    let start = read.wlit_bytes;
+    let mut open: Vec<(Reg, Reg)> = Vec::new();
+    // (x >>> 0 is x: the copying worker finds it by content)
+    for k in 1..4000u64 {
+        match rnd() % 16 {
+            0 | 1 if open.len() < 6 => open.push((made.reg_open_marks(), read.reg_open_marks())),
+            2 if !open.is_empty() => {
+                let (g, h) = open.pop().unwrap();
+                made.reg_cut(&g, vec![], root).unwrap();
+                read.reg_cut(&h, vec![], root).unwrap();
+            }
+            3 if !open.is_empty() => {
+                let (g, h) = open.pop().unwrap();
+                made.reg_keep(&g);
+                read.reg_keep(&h);
+            }
+            _ => {
+                let (m, first) = (BigUint::from(rnd() >> (rnd() % 64)), rnd() % 2 == 0);
+                let nw = read.wlits.len();
+                let [a, b] = [(&mut made, true), (&mut read, false)].map(|(w, copy)| {
+                    let (k, m) = (w.mk_nat(BigUint::from(k)).unwrap(), w.mk_nat(m.clone()).unwrap());
+                    let s = op(w, "shiftRight", x, k);
+                    if copy {
+                        w.whnf(s).unwrap();
+                    }
+                    let v = if first { op(w, "land", m, s) } else { op(w, "land", s, m) };
+                    let v = w.whnf(v).unwrap();
+                    w.nat_ref(v).unwrap().clone()
+                });
+                let want = (&wide >> k as usize) & &m;
+                assert_eq!((&a, &b), (&want, &want), "k {k} m {m:x}");
+                assert!(read.wlits[nw..].iter().all(|l| matches!(l, LitVal::Nat(n) if n.bits() <= 64)), "a copy at {k}");
+            }
+        }
+        assert_eq!(read.wlit_bytes, made.wlit_bytes, "step {k}");
+    }
+    assert!(read.wlit_bytes > start);
+    while let Some((g, h)) = open.pop() {
+        made.reg_cut(&g, vec![], root).unwrap();
+        read.reg_cut(&h, vec![], root).unwrap();
+        assert_eq!(read.wlit_bytes, made.wlit_bytes);
+    }
+
+    // The whole shift asked for after a word of it: the copy, as before.
+    let k = read.mk_nat(BigUint::from(70u32)).unwrap();
+    let s = op(&mut read, "shiftRight", x, k);
+    let v = op(&mut read, "land", s, k);
+    let v = read.whnf(v).unwrap();
+    assert_eq!(read.nat_ref(v), Some(&((&wide >> 70usize) & BigUint::from(70u32))));
+    let v = read.whnf(s).unwrap();
+    assert_eq!(read.nat_ref(v), Some(&(&wide >> 70usize)));
+
+    // A literal the result reaches keeps its bytes, the counts go.
+    let at = read.wlit_bytes;
+    let g = read.reg_open_marks();
+    read.wlit_bytes += 1000;
+    let lit = read.mk_nat(&wide + 1u32).unwrap();
+    let Val::Lit(i) = read.val(lit) else { panic!() };
+    let lit = read.reg_cut(&g, vec![Rcp::LitAt(lit, i)], lit).unwrap();
+    assert_eq!(read.nat_ref(lit), Some(&(&wide + 1u32)));
+    let at = at + (wide.bits() / 8) as usize;
+    assert_eq!(read.wlit_bytes, at);
+
+    // A scratch declaration has its own count, a new session starts at 0.
+    read.enter_scratch();
+    assert_eq!(read.wlit_bytes, 0);
+    read.wlit_bytes += 1000;
+    read.leave_scratch();
+    assert_eq!(read.wlit_bytes, at);
+    read.sess_end = true;
+    read.reset(1);
+    assert_eq!(read.wlit_bytes, 0);
+}
+
+#[test]
 fn used_entry_ids_do_not_wrap() {
     let mut w = rollback_worker();
     let key = |a: u32| smallvec::SmallVec::<[u32; 8]>::from_slice(&[1, 0, a]);
@@ -1826,20 +1919,23 @@ fn binary_neutrals_find_both_argument_orders_and_forget_cut_slots() {
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 9 workers), even when
+    // worker its own pair of block arenas (room for 11 workers), even when
     // tests run concurrently.
-    static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
-    let env = ENV.get_or_init(|| {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_m17_term_memo_envs.ndjson");
+    static ENV: std::sync::OnceLock<&'static Env<'static>> = std::sync::OnceLock::new();
+    static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
+    let shared = |env: &Env| &*Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
+    let env = *ENV.get_or_init(|| {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_nat_shift_mask.ndjson");
         let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 9).unwrap();
+        region().layout(env.main.len(), 11).unwrap();
+        let env = &*Box::leak(Box::new(env));
+        validate_nat_ops(env, shared(env), &FIRST_FAIL, 64 << 20, 48 << 20, None);
         env
     });
-    let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
-    static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
+    let shared = shared(env);
     let mut w = Worker::new(env, shared, &FIRST_FAIL, 1 << 20, false);
     w.reset(0);
     w.reg_poison = false;

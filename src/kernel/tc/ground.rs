@@ -666,6 +666,21 @@ pub(super) fn nat_bits(x: &BigUint, k: u64, w: u64) -> BigUint {
     BigUint::from_u64_digits(&out)
 }
 
+/// `(x >>> k) &&& m` for a mask of one word and a shift past one word: the
+/// word of `x` at bit `k` under the mask, without the shifted copy, and the
+/// bytes that copy would have had. None: the plain path's.
+pub(super) fn word_of_shift(x: &BigUint, k: &BigUint, m: &BigUint) -> Option<(u64, usize)> {
+    let (k, m) = (k.to_u64()?, m.to_u64()?);
+    let left = x.bits().saturating_sub(k);
+    if left <= 64 {
+        return None;
+    }
+    let mut d = x.iter_u64_digits().skip((k / 64) as usize);
+    let (lo, hi) = (d.next()?, d.next()?);
+    let r = if k % 64 == 0 { lo } else { lo >> (k % 64) | hi << (64 - k % 64) };
+    Some((r & m, (left / 8) as usize))
+}
+
 /// Sum the shifted words of `x >> t` in one pass, skipping zero words
 /// without allocating a separate big integer for every k-bit chunk.
 fn folded_words(x: &BigUint, t: u64, k: u64) -> BigUint {
