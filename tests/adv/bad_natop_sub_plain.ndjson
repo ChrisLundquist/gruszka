@@ -60,7 +60,7 @@
 {"ie":42,"const":{"name":12,"us":[]}}
 {"ie":43,"app":{"fn":42,"arg":40}}
 {"ie":44,"app":{"fn":43,"arg":41}}
-{"ie":45,"natVal":"5"}
+{"ie":45,"natVal":"2"}
 {"ie":46,"sort":0}
 {"ie":47,"forallE":{"type":1,"body":46,"name":4,"binderInfo":"default"}}
 {"ie":48,"app":{"fn":5,"arg":45}}

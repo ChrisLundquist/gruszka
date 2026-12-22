@@ -891,7 +891,7 @@ impl Worker {
         self.tick()?;
         let key = match c {
             Cl::T(t, e, ls) => {
-                if matches!(self.tk(t), SORT | CONST | NAT | STR) {
+                if matches!(self.tk(t), SORT | CONST | NAT | STR | BYTES) {
                     return Ok(false);
                 }
                 (t, e.base, e.top, ls, depth)
@@ -2699,7 +2699,7 @@ impl Worker {
                         Atom::Const(self.env.canon(n.a), smallvec::SmallVec::from_slice(self.ll_get(llr)))
                     }
                     SORT => Atom::Sort(self.lsub(n.a, ls)),
-                    NAT | STR => Atom::Lit(n.a),
+                    NAT | STR | BYTES => Atom::Lit(n.a),
                     PROJ => Atom::Proj(self.env.canon(self.proj_name(t)), n.b, Sx::T(n.a, e, ls)),
                     LET => Atom::Let(t, e, ls),
                     k if is_lam(k) || is_pi(k) => Atom::Bind(t, e, ls),
@@ -2724,6 +2724,7 @@ impl Worker {
             || match (self.lit(i), self.lit(j)) {
                 (LitVal::Nat(a), LitVal::Nat(b)) => a == b,
                 (LitVal::Str(a), LitVal::Str(b)) => a == b,
+                (LitVal::Bytes(a), LitVal::Bytes(b)) => a == b,
                 _ => false,
             }
     }

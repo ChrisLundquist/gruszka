@@ -619,6 +619,7 @@ impl susz::allow::Source for EnvSource<'_, '_> {
                 }
                 env::NAT => lit |= susz::parts::LIT_NAT_SIG,
                 env::STR => lit |= susz::parts::LIT_STR_SIG,
+                env::BYTES => lit |= susz::parts::LIT_BYTE_ARRAY_SIG,
                 _ => {}
             }
         }
@@ -692,6 +693,8 @@ fn write_kompot(
     let producer = kompot_producer(workers, pins.exe.sha256);
     let names = susz::read::File::open(bytes).map_err(|e| e.to_string())?.counts[0];
     let carried_from = kin.map_or([0; 32], |ki| ki.k.binding.carried_from);
+    let src = EnvSource { env };
+    let keys = std::cell::LazyCell::new(|| susz::allow::Allow::new(&src, &producer));
     let traces: Vec<kompot::Trace> = traces
         .iter()
         .enumerate()
@@ -702,7 +705,14 @@ fn write_kompot(
                 }
             }
             match t.lock().unwrap().take() {
-                Some(t) => kompot::Trace { uncarryable: t.uncarryable, recheck: false, untraced: false, reads: t.reads, absent: t.absent },
+                Some(t) => {
+                    // The operation may precede UInt8.ofNat. Its own key
+                    // then misses that implicit dependency. Allow reuse
+                    // only if the consumer's key covers *all* the reads.
+                    let recheck = t.recheck && !(t.byte_rule
+                        && tc::covered_by_key(env, &keys, env.decl_rows[d].0, &t));
+                    kompot::Trace { uncarryable: t.uncarryable, recheck, untraced: false, reads: t.reads, absent: t.absent }
+                }
                 None => kompot::Trace::default(),
             }
         })
@@ -1165,6 +1175,8 @@ pub fn run() {
         .filter(|&m| (4..=1 << 20).contains(&m))
         .map_or(1 << 30, |m| m << 20);
     let stack_limit = stack - (stack / 4).min(64 << 20);
+    let producer = pins.as_ref().map(|p| kompot_producer(workers, p.exe.sha256));
+    tc::validate_nat_ops(env, shared, first_fail, stack, stack_limit, producer);
     // per worker: declaration being checked (u32::MAX: none)
     let running: Vec<AtomicU32> = (0..active).map(|_| AtomicU32::new(u32::MAX)).collect();
     // milestone 37: when each worker's current declaration began (ms since

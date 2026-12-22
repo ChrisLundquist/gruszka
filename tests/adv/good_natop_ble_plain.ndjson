@@ -85,7 +85,7 @@
 {"ie":60,"app":{"fn":59,"arg":57}}
 {"ie":61,"sort":0}
 {"ie":62,"forallE":{"type":36,"body":61,"name":4,"binderInfo":"default"}}
-{"ie":63,"app":{"fn":5,"arg":40}}
+{"ie":63,"app":{"fn":5,"arg":38}}
 {"ie":64,"app":{"fn":12,"arg":60}}
 {"ie":65,"forallE":{"type":63,"body":64,"name":4,"binderInfo":"default"}}
 {"ie":66,"forallE":{"type":62,"body":65,"name":4,"binderInfo":"default"}}

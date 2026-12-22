@@ -169,7 +169,7 @@ pub struct Names {
     pub peq_heads: FxHashSet<u64>,
     /// literals that are not small Nats, by content
     plits_n: FxHashMap<BigUint, u32>,
-    plits_s: FxHashMap<Box<str>, u32>,
+    plits_s: FxHashMap<Box<[u8]>, u32>,
     #[cfg(feature = "cnt")]
     plits_h: FxHashMap<u64, u32>,
     pub phits: u64,
@@ -420,11 +420,16 @@ impl Worker {
                     self.nm.node(T_LIT, id, 0)
                 }
             },
-            LitVal::Str(s) => {
-                let s = s.clone();
+            l @ (LitVal::Str(_) | LitVal::Bytes(_)) => {
+                // Same payload may occur in both namespaces.
+                let (s, kind) = match l {
+                    LitVal::Str(s) => (s.as_bytes().into(), 0),
+                    LitVal::Bytes(b) => (b.clone(), 1),
+                    _ => unreachable!(),
+                };
                 let c = self.nm.plits_n.len() + self.nm.plits_s.len();
                 let id = *self.nm.plits_s.entry(s).or_insert(c as u32);
-                self.nm.node(T_LIT, id, 0)
+                self.nm.node(T_LIT, id, kind)
             }
         }
     }
@@ -467,7 +472,7 @@ impl Worker {
                 let l = self.lsub(self.ta(t), ls);
                 self.nm.node(T_SORT, l, 0)
             }
-            NAT | STR => self.nm_lit(self.ta(t)),
+            NAT | STR | BYTES => self.nm_lit(self.ta(t)),
             APP => {
                 let f = self.nt(self.ta(t), env, ls, depth);
                 let a = if f == NONE { NONE } else { self.nt(self.tb(t), env, ls, depth) };

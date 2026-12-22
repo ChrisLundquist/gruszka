@@ -221,7 +221,7 @@ Gruszka implements Lean's type theory, including:
 - Universe polymorphism and definitional equality.
 - Mutual and nested inductive types, with recursors built by Gruszka and
   compared with the export.
-- Quotients, proof irrelevance, and the Nat and String literal extensions.
+- Quotients, proof irrelevance, and the Nat, String and ByteArray literal extensions.
 - The inductive flags of lean4export 3.2 (lean4#16595: impredicative, K,
   projections, eta, large elimination), checked by Lean's new rules and
   then used. An export without them is checked by the old rules; a file
@@ -244,7 +244,7 @@ partial declaration rejects the file even when nothing uses it. The
 official replay (`leanchecker`) and Pestka skip such declarations instead
 and accept that file.
 
-**The whole file is untrusted, including the prelude, apart from Nat arithmetic (below).** A file can define
+**The whole file is untrusted, including the prelude.** A file can define
 its own `Quot`, `Nat` or `Eq`, or state its own recursor rules. Gruszka
 builds the quotient package and every recursor itself and compares
 them with the file, checks the shape of the declarations used by the
@@ -254,26 +254,37 @@ differential fuzzer against the reference kernel, which has not found it
 accepting anything the reference kernel rejects. A file with its own
 prelude can still make the two differ on Nat arithmetic (below).
 
-**Nat arithmetic is trusted.** The 14 Nat operations (`Nat.add`, `sub`,
-`mul`, `div`, `mod`, `gcd`, `beq`, `ble`, `land`, `lor`, `xor`,
-`shiftLeft`, `shiftRight`, `pow`) are computed natively on literals,
-recognized by name, when the constant is a safe definition with no
-universe parameters whose type is syntactically `Nat → Nat → Nat` (`Nat →
-Nat → Bool` for `beq` and `ble`), with `Nat` the built-in inductive and,
-for `beq` and `ble`, `Bool` the built-in one (`Bool : Type`, constructors
-`Bool.false` then `Bool.true`). Any other constant of one of these names is
-an ordinary constant. The body of such a definition, and everything it
-uses, is type-checked like any other, but that it computes what the native
-arithmetic computes is trusted, not checked: a file whose own definitions
-disagree with it can prove `False` without any axiom. Lean's kernel
-recognizes the operations by name (with no universe levels) alone, so on a
-file with its own prelude the two can differ: Gruszka unfolds an operation
-whose type is not syntactically the one above (written with a beta-redex,
-say, or with another codomain), or `Nat.beq` and `Nat.ble` over another
-`Bool`, where Lean computes; an axiom or opaque of one of these names stays
-stuck in Gruszka and is computed by Lean; and Gruszka computes a closed
-operation natively even when the other side of a comparison has a free
-variable, where Lean may unfold first.
+**Native Nat arithmetic requires validation.** Gruszka has literal
+shortcuts for `Nat.add`, `sub`, `mul`, `div`, `mod`, `gcd`, `beq`, `ble`,
+`land`, `lor`, `xor`, `shiftLeft`, `shiftRight` and `pow`. A candidate
+must be a safe definition with no universe parameters and syntactic type
+`Nat → Nat → Nat` (or `Nat → Nat → Bool` for the two comparisons). The
+kernel checks the inductive blocks of Nat and, for comparisons, Bool.
+
+Before parallel checking, the kernel checks each candidate's recursion
+equations by definitional equality on fresh variables. It uses the body
+from the file and only previously validated shortcuts. For fuel-based
+loops it checks the initial fuel, the guards and both outcomes of a step
+with arbitrary positive fuel. Bitwise operations also need all four
+entries of the Boolean truth table. These checks are sufficient conditions.
+A different implementation can miss a shortcut even if extensionally
+correct. In that case the ordinary unfolding rules apply, which can be
+much slower. The regular declaration checks still apply to the entire
+file. Set `GRUSZKA_NAT_OPS=1` to print the enabled operations and validation
+time on stderr.
+
+**Byte arrays and strings.** A byte array literal stands for
+`ByteArray.mk (Array.mk [UInt8.ofNat b, ...])`. Gruszka checks the full
+types of the constants in that expansion. Native `ByteArray.size` and
+`ByteArray.getAsNat!` require the defining equations on arbitrary lists.
+The latter must also return each of the 256 byte values at index zero and
+zero on the empty list at every index. Failure leaves ordinary unfolding.
+
+String literals still stand for `String.ofList [Char.ofNat c, ...]`.
+This requires a usable `String.ofList` before the literal, including in
+Lean 4.38 exports. The bytes and the validity proof are read from the
+fields of that real constructor. See [docs/byte-arrays.md](docs/byte-arrays.md)
+for the argument.
 
 ## A few things inside
 

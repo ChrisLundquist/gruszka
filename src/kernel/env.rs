@@ -24,6 +24,7 @@ pub const LET: u8 = 12;
 pub const NAT: u8 = 13;
 pub const STR: u8 = 14;
 pub const PROJ: u8 = 15;
+pub const BYTES: u8 = 16;
 
 #[inline(always)]
 pub fn is_lam(k: u8) -> bool {
@@ -44,7 +45,7 @@ pub fn is_pi(k: u8) -> bool {
 /// | APP   | fn         | arg          | used mask               |
 /// | LAM/PI| type       | body         | used mask               |
 /// | LET   | type       | value        | U_SIDE + index into `lets` |
-/// | NAT/STR| index into `Env::lits` | - | 0                    |
+/// | NAT/STR/BYTES| index into `Env::lits` | - | 0                    |
 /// | PROJ  | struct expr| field index  | U_SIDE + index into `projs` |
 ///
 /// Night 11-27: the used mask (see `Used`) lives in the node, not in a
@@ -532,6 +533,7 @@ impl Side {
 pub enum LitVal {
     Nat(BigUint),
     Str(Box<str>),
+    Bytes(Box<[u8]>),
 }
 
 /// The used mask of a term as two words: `lo` has bit i for #i (i < 63)
@@ -699,6 +701,11 @@ pub fn push_expr(
             lits.push(LitVal::Str(s.into()));
             cols.push(STR, i, 0, 0, 0, 0)
         }
+        Expr::ByteArray(b) => {
+            let i = lit_base + lits.len() as u32;
+            lits.push(LitVal::Bytes(b.into()));
+            cols.push(BYTES, i, 0, 0, 0, 0)
+        }
         Expr::Proj(s, f, x) => {
             let x = r(x);
             let rr = rg(cols, x);
@@ -825,6 +832,11 @@ impl<T: Copy> Sealed<T> {
 /// What one declaration's check read, as Kompot's TRACES has it.
 #[derive(Default, Clone, Debug)]
 pub struct Trace {
+    /// A validation read outside the static key needs a fresh check
+    /// even if the ordinary Merkle closure did not change.
+    pub recheck: bool,
+    /// Byte rules may depend on UInt8.ofNat through the literal alone.
+    pub byte_rule: bool,
     pub uncarryable: bool,
     /// `const << 2 | part`, sorted, no duplicates
     pub reads: Vec<u64>,
@@ -834,6 +846,8 @@ pub struct Trace {
 
 #[derive(Default)]
 struct TraceBuf {
+    nat_seen: u16,
+    recheck: bool,
     /// per row: the parts read in this declaration
     mask: Vec<u8>,
     touched: Vec<u32>,
@@ -1024,6 +1038,27 @@ impl Tracer {
             }
         }
     }
+    /// Import the whole decision once per consumer, including decisions
+    /// used when validating this one. Sig reads here are explicit because
+    /// a prerequisite operation may have been looked up by name.
+    fn nat_validation(&self, op: usize, row: u32) {
+        let mask = 1u16 << op;
+        if self.b().nat_seen & mask != 0 {
+            return;
+        }
+        self.b().nat_seen |= mask;
+        let t = self.names.unwrap().nat_traces[op].get().expect("completed Nat validation");
+        self.b().recheck |= t.recheck;
+        // An operation's own body isn't a read of its own trace.
+        self.read(row, P_VALUE);
+        for &read in &t.reads {
+            self.read_slow((read >> 2) as u32, (read & 3) as u8);
+        }
+        for &i in &t.absent {
+            self.absent(i);
+        }
+    }
+
     /// The check used work done for another declaration (`site` names
     /// it). Recording means `--brew`, `--drink` or `--kompot-trap`, in which
     /// every declaration is checked on its own (Kompot 0, section 6,
@@ -1094,6 +1129,8 @@ impl Tracer {
             }
             b.touched.clear();
             b.absent.clear();
+            b.nat_seen = 0;
+            b.recheck = false;
             b.uncarryable = false;
             b.own = (first, first + n);
         }
@@ -1114,7 +1151,7 @@ impl Tracer {
         reads.sort_unstable();
         let mut absent = b.absent.clone();
         absent.sort_unstable();
-        Trace { uncarryable: b.uncarryable, reads, absent }
+        Trace { uncarryable: b.uncarryable, recheck: b.recheck, byte_rule: b.nat_seen >> NAT_OPS.len() != 0, reads, absent }
     }
 }
 }
@@ -1237,6 +1274,8 @@ pub struct Known {
     /// {α : Type u} → α → List α → List α`: a string literal's expansion
     /// is well typed, and a String
     pub string_expand_ok: bool,
+    /// The entire constructor application for a byte literal is well typed.
+    pub bytes_expand_ok: bool,
 }
 
 pub const NONE: u32 = u32::MAX;
@@ -1287,16 +1326,33 @@ pub const BUILTINS: &[&[&str]] = &[
     // last, so the indices above stay (kvis: 24 and 25 are Bool's
     // constructors)
     &["Bool"],
+    &["ByteArray"],
+    &["Array"],
+    &["Array", "mk"],
+    &["UInt8"],
+    &["UInt8", "ofNat"],
 ];
+
+pub const BYTE_ARRAY: u32 = 37;
+pub const ARRAY: u32 = 38;
+pub const ARRAY_MK: u32 = 39;
+pub const UINT8: u32 = 40;
+pub const UINT8_OF_NAT: u32 = 41;
 
 /// `nat_op` table, Kompot builds only (the plain checker stores 0): a row
 /// of a built-in's name that is not the built-in. NAT_OWN: its own sig
 /// says so (universe parameters, not a safe definition, another type);
 /// NAT_BLOCKS: its sig would do, Nat's block (NAT_BLOCKS_BOOL: or Bool's,
 /// for beq and ble) is not the built-in's.
+// NAT_FAILED + op: its signature qualified but its equations failed.
+const NAT_FAILED: u8 = 128;
 const NAT_OWN: u8 = 254;
 const NAT_BLOCKS: u8 = 255;
 const NAT_BLOCKS_BOOL: u8 = 253;
+// Operation codes are 1-based. The 16 validation bits fit in TraceBuf.
+pub const BYTE_SIZE: u8 = 15;
+pub const BYTE_GET: u8 = 16;
+pub const BYTE_OPS: [&str; 2] = ["size", "getAsNat!"];
 pub const NAT_OPS: [&str; 14] =
     ["add", "sub", "mul", "div", "mod", "gcd", "beq", "ble", "land", "lor", "xor", "shiftLeft", "shiftRight", "pow"];
 
@@ -1330,10 +1386,15 @@ pub struct Env<'f> {
     pub row_of_canon: Vec<u32>,
     /// Recursor rows: the inductive of the major premise (canonical name), if found.
     rec_major: FxHashMap<u32, u32>,
-    /// Per row: 1 + index into NAT_OPS, 100 Nat.succ, 0 other (Lean's
+    /// Per row: 1 + index into NAT_OPS or BYTE_OPS after it, 100 Nat.succ, 0 other (Lean's
     /// kernel computes these on literals and nothing else: Nat.log2 and the
     /// rest unfold from their definitions).
-    nat_op: Vec<u8>,
+    nat_op: Vec<std::sync::atomic::AtomicU8>,
+    /// Nat candidates in declaration order, then byte candidates (which
+    /// may need a later UInt8.ofNat and its arithmetic).
+    pub nat_candidates: Vec<(u32, usize)>,
+    /// Tracing only. Earlier decisions can be read while proving later ones.
+    nat_traces: Vec<std::sync::OnceLock<Trace>>,
     /// The file's inductive types carry the flags of lean4export 3.2
     /// (every one of them: the reader rejects a file mixing flagged and
     /// unflagged blocks).
@@ -1370,22 +1431,48 @@ impl<'f> Env<'f> {
     pub fn known_row(&self, canon: u32) -> u32 {
         self.row_of_canon.get(canon as usize).copied().unwrap_or(NONE)
     }
+    pub(super) fn native_enabled(&self, row: u32) -> bool {
+        (1..=NAT_OPS.len() as u8).contains(&self.nat_op[row as usize].load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Only the pre-pass writes this table. It joins before workers start.
+    pub(super) fn finish_nat_op(&self, row: u32, op: usize, ok: bool, trace: Trace) {
+        if KOMPOT {
+            self.nat_traces[op].set(trace).expect("one decision per operation");
+        }
+        let code = if ok { 1 + op as u8 } else if KOMPOT { NAT_FAILED + op as u8 } else { 0 };
+        self.nat_op[row as usize].store(code, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// `nat_op` of a row: nonzero only for the built-in Nat operation (a
     /// safe definition, no universe parameters, the built-in's type, Nat
-    /// the built-in, and Bool for beq and ble), which the check relies on
-    /// (its sig, Nat's and Bool's).
-    /// A row with the name of a Nat operation that is not the built-in
-    /// answers 0 from the sigs the refusal rests on, which are read just the
-    /// same: its own (NAT_OWN), and the blocks' when its own would do.
+    /// the built-in, Bool for beq and ble, and verified equations).
+    /// Kompot records the sig filters and, for every candidate, the
+    /// validation reads behind either answer.
     #[inline(always)]
     pub fn nat_op(&self, tr: &Tracer, row: u32) -> u8 {
-        let x = self.nat_op[row as usize];
+        let x = self.nat_op[row as usize].load(std::sync::atomic::Ordering::Relaxed);
         // the plain checker's loader stores 0 for a row that is not the built-in
         if KOMPOT && x != 0 {
             // a rule by the constant's name
             tr.builtin(row);
             if x == NAT_OWN {
                 return 0;
+            }
+            traced! {
+                // In some exports the operation precedes UInt8.ofNat.
+                // No valid byte literal can be used in that gap. Do not
+                // import a decision from the future into a prefix trace.
+                let code = if x >= NAT_FAILED { x - NAT_FAILED + 1 } else { x };
+                if matches!(code, BYTE_SIZE | BYTE_GET) {
+                    let of_nat = self.known_row(self.builtin_canon[UINT8_OF_NAT as usize]);
+                    if of_nat == NONE || of_nat >= tr.b().own.0 {
+                        tr.absent(UINT8_OF_NAT);
+                        return 0;
+                    }
+                    tr.nat_validation((code - 1) as usize, row);
+                    return if x >= NAT_FAILED { 0 } else { code };
+                }
             }
             // Nat declared before the operation (a built-in's type names
             // it), so visible wherever the operation is
@@ -1395,7 +1482,7 @@ impl<'f> Env<'f> {
             }
             // beq and ble (1 + 6, 1 + 7): so is Bool (their type names it),
             // whose block decides as well
-            if x == 7 || x == 8 || x == NAT_BLOCKS_BOOL {
+            if x == 7 || x == 8 || x == NAT_BLOCKS_BOOL || x == NAT_FAILED + 6 || x == NAT_FAILED + 7 {
                 let b = self.known_row(self.known.bool);
                 if b != NONE && self.consts.decl(b) < self.consts.decl(row) {
                     tr.builtin(b);
@@ -1403,6 +1490,15 @@ impl<'f> Env<'f> {
             }
             if x == NAT_BLOCKS || x == NAT_BLOCKS_BOOL {
                 return 0;
+            }
+            traced! {
+                if x >= NAT_FAILED {
+                    tr.nat_validation((x - NAT_FAILED) as usize, row);
+                    return 0;
+                }
+                if x <= NAT_OPS.len() as u8 {
+                    tr.nat_validation((x - 1) as usize, row);
+                }
             }
         }
         x
@@ -1464,6 +1560,9 @@ fn params(h: &susz::read::Head<'_>) -> Box<[u32]> {
 
 impl<'a> Visit<'a> for Loader {
     type Error = ();
+    fn supports_byte_arrays(&self) -> bool {
+        true
+    }
     fn name(&mut self, _id: u32, _prefix: u32, _part: Component<'a>) -> Result<(), ()> {
         Ok(())
     }
@@ -1926,6 +2025,7 @@ fn load_into<'f>(
         nat_ok: false,
         string_ok: false,
         string_expand_ok: false,
+        bytes_expand_ok: false,
     };
     for (i, op) in NAT_OPS.iter().enumerate() {
         known.nat_ops[i] = find(&["Nat", op]);
@@ -2056,74 +2156,88 @@ fn load_into<'f>(
     // a string literal's expansion `String.ofList [Char.ofNat c, ...]`
     // (a `List.{0} Char` of List's constructors) is a String
     let (list, ch, string) = (known.list, known.char_, known.string);
-    let is_list_char = |t: u32| {
-        let x = n[t as usize];
-        x.kind == APP
-            && list != NONE
-            && n[x.a as usize].kind == CONST
-            && n[x.a as usize].b != 0
-            && side.lvls[n[x.a as usize].b as usize] == 1
-            && side.lvls[n[x.a as usize].b as usize + 1] == 0
-            && canon_at(x.a) == list
-            && is_const(x.b, ch)
+    // A type family or constructor at its *whole* type. Check each node
+    // kind before following child offsets, even for malformed signatures.
+    let at_level = |t: u32, c: u32, level: u32| {
+        let f = n[t as usize];
+        f.kind == CONST && f.b != 0 && side.lvls[f.b as usize] == 1
+            && side.lvls[f.b as usize + 1] == level && c != NONE && canon_at(t) == c
     };
-    // List's constructors at their whole types, over their one universe
-    // parameter: `List.nil.{u} : {α : Type u} → List.{u} α` and
-    // `List.cons.{u} : {α : Type u} → α → List.{u} α → List.{u} α`.
-    // The expansion applies them to `Char` (and a head and a tail) and
-    // nothing else, so any other type (`nil : {α : Type u} → False →
-    // List α`) would leave it ill-typed, and the literal an element of a
-    // String that may be empty.
-    let list_ctor = |c: u32, cons: bool| {
+    let family_of = |t: u32, c: u32, a: u32| {
+        let x = n[t as usize];
+        x.kind == APP && at_level(x.a, c, 0) && is_const(x.b, a)
+    };
+    let universe = |ci: &ConstInfo| {
+        let [u] = ci.lparams[..] else { return None };
+        let p = *lvl_intern.get(&(4, st.name_canon[u as usize], 0))?;
+        let succ = *lvl_intern.get(&(1, p, 0))?;
+        Some((p, succ))
+    };
+    let sort = |t: u32, l: u32| n[t as usize].kind == SORT && n[t as usize].a == l;
+    let family = |c: u32, ctors: &[u32]| {
         row(c).is_some_and(|ci| {
-            let [u] = ci.lparams[..] else { return false };
-            let Some(&p) = lvl_intern.get(&(4, st.name_canon[u as usize], 0)) else { return false };
-            let Some(&succ_p) = lvl_intern.get(&(1, p, 0)) else { return false };
+            let Some((_, l)) = universe(ci) else { return false };
+            matches!(&ci.kind, CKind::Induct { nparams: 1, nindices: 0, ctors: cs, .. }
+                if cs.iter().map(|&x| st.name_canon[x as usize]).eq(ctors.iter().copied()))
+                && is_arrow(ci.ty, &|t| sort(t, l), &|t| sort(t, l))
+        })
+    };
+    // After {α : Type u}, nil returns List α, cons takes α and List α,
+    // Array.mk takes List α. No extra argument (e.g. False) is allowed.
+    let list_or_array_ctor = |c: u32, parent: u32, fields: u32| {
+        row(c).is_some_and(|ci| {
+            let Some((p, l)) = universe(ci) else { return false };
             let var = |t: u32, i: u32| n[t as usize].kind == BVAR && n[t as usize].a == i;
-            // `List.{u} α`, α the variable `i`
-            let list_of = |t: u32, i: u32| {
+            let of = |t: u32, f: u32, i: u32| {
                 let x = n[t as usize];
-                if x.kind != APP {
-                    return false;
-                }
-                // the head is read only once `t` is known to be an application
-                let f = n[x.a as usize];
-                f.kind == CONST
-                    && f.b != 0
-                    && side.lvls[f.b as usize] == 1
-                    && side.lvls[f.b as usize + 1] == p
-                    && canon_at(x.a) == list
-                    && var(x.b, i)
+                x.kind == APP && at_level(x.a, f, p) && var(x.b, i)
             };
             let t = n[ci.ty as usize];
-            // `{α : Type u} →`
-            if list == NONE
-                || !matches!(ci.kind, CKind::Ctor { induct, .. } if st.name_canon[induct as usize] == list)
-                || !is_pi(t.kind)
-                || n[t.a as usize].kind != SORT
-                || n[t.a as usize].a != succ_p
+            if !matches!(ci.kind, CKind::Ctor { induct, nparams: 1, nfields, .. }
+                    if st.name_canon[induct as usize] == parent && nfields == fields)
+                || !is_pi(t.kind) || !sort(t.a, l)
             {
                 return false;
             }
-            if !cons {
-                return list_of(t.b, 0);
+            if fields == 0 {
+                return of(t.b, parent, 0);
             }
-            // each child is read only once its parent is known to be a Pi
-            let head = n[t.b as usize];
-            if !is_pi(head.kind) || !var(head.a, 0) {
-                return false;
+            let mut tail = n[t.b as usize];
+            if fields == 2 {
+                if !is_pi(tail.kind) || !var(tail.a, 0) {
+                    return false;
+                }
+                tail = n[tail.b as usize];
             }
-            let tail = n[head.b as usize];
-            is_pi(tail.kind) && list_of(tail.a, 1) && list_of(tail.b, 2)
+            is_pi(tail.kind) && of(tail.a, list, fields - 1) && of(tail.b, parent, fields)
         })
     };
-    known.string_expand_ok = known.string_ok
-        && known.nat_ok
+    let list_ok = known.nat_ok
+        && family(list, &[known.list_nil, known.list_cons])
+        && list_or_array_ctor(known.list_nil, list, 0)
+        && list_or_array_ctor(known.list_cons, list, 2);
+    known.string_expand_ok = known.string_ok && list_ok
         && plain_type(ch).is_some()
-        && typed(known.string_of_list, &|t| is_arrow(t, &is_list_char, &|t| is_const(t, string)))
-        && typed(known.char_of_nat, &|t| is_arrow(t, &is_nat, &|t| is_const(t, ch)))
-        && list_ctor(known.list_nil, false)
-        && list_ctor(known.list_cons, true);
+        && typed(known.string_of_list, &|t| is_arrow(t, &|t| family_of(t, list, ch), &|t| is_const(t, string)))
+        && typed(known.char_of_nat, &|t| is_arrow(t, &is_nat, &|t| is_const(t, ch)));
+    let builtin = |i: u32| find(BUILTINS[i as usize]);
+    let (ba, array, uint) = (builtin(BYTE_ARRAY), builtin(ARRAY), builtin(UINT8));
+    // ByteArray's signature contains the constructor, including its
+    // name and type. Never resolve a free-standing ByteArray.mk for a
+    // literal. It is not a separate implied name in Susz.
+    let mk = plain_type(ba).and_then(|cs| match cs {
+        [ctor] => Some(st.name_canon[*ctor as usize]),
+        _ => None,
+    }).unwrap_or(NONE);
+    known.bytes_expand_ok = list_ok
+        && plain_type(uint).is_some()
+        && typed(builtin(UINT8_OF_NAT), &|t| is_arrow(t, &is_nat, &|t| is_const(t, uint)))
+        && family(array, &[builtin(ARRAY_MK)])
+        && list_or_array_ctor(builtin(ARRAY_MK), array, 1)
+        && mk != NONE && mk == find(&["ByteArray", "mk"])
+        && row(mk).is_some_and(|ci| matches!(ci.kind, CKind::Ctor { induct, nparams: 0, nfields: 1, unsafe_: false, .. }
+            if st.name_canon[induct as usize] == ba))
+        && typed(mk, &|t| is_arrow(t, &|t| family_of(t, array, uint), &|t| is_const(t, ba)));
     if !known.nat_ok {
         known.nat_zero_lit = NONE;
         known.nat_succ_lit = NONE;
@@ -2146,12 +2260,11 @@ fn load_into<'f>(
         })
         && bool_ctor(known.bool_false, 0)
         && bool_ctor(known.bool_true, 1);
-    // a Nat operation is the built-in when Nat is, it is a safe definition
+    // A Nat operation is a candidate when Nat is, it is a safe definition
     // (not an axiom, opaque or theorem) with no universe parameters and the
     // built-in's type (`Nat → Nat → Nat`; `Nat → Nat → Bool` for beq and
     // ble, Bool the built-in's); otherwise it is an ordinary constant. Its
-    // body is checked as any definition's, but computed natively: that its
-    // arithmetic agrees with the body is trusted (README, Trust surface).
+    // body has to pass the kernel equations before the rule is enabled.
     // (the operation's own sig: whether the blocks matter at all)
     let dec = |j: usize| NAT_OPS[j] == "beq" || NAT_OPS[j] == "ble";
     let op_own = |c: &ConstInfo, j: usize| -> bool {
@@ -2160,14 +2273,16 @@ fn load_into<'f>(
             && matches!(c.kind, CKind::Defn { safety: 0, .. })
             && is_arrow(c.ty, &is_nat, &|u| is_arrow(u, &is_nat, &|t| is_const(t, res)))
     };
-    let mut nat_op = vec![0u8; ld.consts.len()];
+    let mut nat_candidates = Vec::new();
+    let mut nat_op: Vec<std::sync::atomic::AtomicU8> = Vec::with_capacity(ld.consts.len());
     for (i, c) in ld.consts.iter().enumerate() {
         let cn = st.name_canon[c.name as usize];
         let x = if let Some(j) = known.nat_ops.iter().position(|&x| x == cn && x != NONE) {
             if !op_own(c, j) {
                 NAT_OWN
             } else if known.nat_ok && (!dec(j) || bool_ok) {
-                1 + j as u8
+                nat_candidates.push((i as u32, j));
+                0
             } else if dec(j) {
                 NAT_BLOCKS_BOOL
             } else {
@@ -2183,9 +2298,20 @@ fn load_into<'f>(
         // a row of a built-in's name that is not the built-in answers 0
         // from the sigs the refusal rests on, which Kompot reads just the
         // same (`Env::nat_op`)
-        nat_op[i] = x;
-        if x >= NAT_BLOCKS_BOOL && !KOMPOT {
-            nat_op[i] = 0;
+        nat_op.push(if x >= NAT_BLOCKS_BOOL && !KOMPOT { 0 } else { x }.into());
+    }
+    for (j, name) in BYTE_OPS.iter().enumerate() {
+        let cn = find(&["ByteArray", name]);
+        let Some(&r) = row_of_canon.get(cn as usize).filter(|&&r| r != NONE) else { continue };
+        let c = &ld.consts[r as usize];
+        if c.lparams.is_empty() && matches!(c.kind, CKind::Defn { safety: 0, .. })
+            && is_arrow(c.ty, &|t| is_const(t, ba), &|u| {
+                if j == 0 { is_nat(u) } else { is_arrow(u, &is_nat, &is_nat) }
+            })
+        {
+            nat_candidates.push((r, NAT_OPS.len() + j));
+        } else if KOMPOT {
+            nat_op[r as usize] = NAT_OWN.into();
         }
     }
     // milestone 24s: the quotient package's names are reserved. Lean's
@@ -2214,6 +2340,8 @@ fn load_into<'f>(
     st.blocks = Vec::new();
     Ok(Env {
         nat_op,
+        nat_candidates,
+        nat_traces: if KOMPOT { (0..NAT_OPS.len() + BYTE_OPS.len()).map(|_| Default::default()).collect() } else { vec![] },
         bytes,
         st,
         main,

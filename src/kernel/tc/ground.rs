@@ -30,8 +30,8 @@ pub(super) type O = Rc<Obj>;
 
 pub(super) enum Obj {
     Nat(BigUint),
-    /// a string literal (index into the literal table)
-    Str(u32),
+    /// a string or byte array literal (index into the literal table)
+    Seq(u32),
     /// a constant applied to arguments: a constructor (`ctor`), or a
     /// constant that does not reduce with them; `part`: a recursor or
     /// quotient eliminator short of its major premise
@@ -298,7 +298,7 @@ thread_local! {
 fn kind_ix(o: &Obj) -> usize {
     match o {
         Obj::Nat(_) => 0,
-        Obj::Str(_) => 1,
+        Obj::Seq(_) => 1,
         Obj::Con { .. } => 2,
         Obj::Clo { .. } => 3,
         Obj::G(_) => 4,
@@ -373,7 +373,7 @@ fn env_sid(sh: &Share, e: &Env) -> u64 {
 fn obj_sid(sh: &Share, o: &Obj) -> u64 {
     match o {
         Obj::Nat(n) => n.iter_u64_digits().fold(3, hmix),
-        Obj::Str(i) => hmix(4, *i as u64),
+        Obj::Seq(i) => hmix(4, *i as u64),
         Obj::Con { row, llr, args, .. } => {
             args.iter().fold(hmix(hmix(5, *row as u64), *llr as u64), |h, a| hmix(h, sid_of(sh, Rc::as_ptr(a) as usize)))
         }
@@ -534,7 +534,7 @@ impl Drop for Obj {
             });
         }
         match self {
-            Obj::Nat(_) | Obj::Str(_) | Obj::G(_) | Obj::Erased => return,
+            Obj::Nat(_) | Obj::Seq(_) | Obj::G(_) | Obj::Erased => return,
             Obj::Con { args, .. } if args.is_empty() => return,
             _ => {}
         }
@@ -1168,7 +1168,7 @@ impl Worker {
             }
             let ok = match (&*x, &*y) {
                 (Obj::Nat(p), Obj::Nat(q)) => p == q,
-                (Obj::Str(i), Obj::Str(j)) => self.lit(*i) == self.lit(*j),
+                (Obj::Seq(i), Obj::Seq(j)) => self.lit(*i) == self.lit(*j),
                 (Obj::Nat(n), Obj::Con { row, args, ctor: true, .. }) | (Obj::Con { row, args, ctor: true, .. }, Obj::Nat(n)) => {
                     let k = self.env.known;
                     if n.is_zero() {
@@ -1259,7 +1259,7 @@ impl Worker {
         }
         let o = match self.lit(i) {
             LitVal::Nat(n) => mk(Obj::Nat(n.clone())),
-            LitVal::Str(_) => mk(Obj::Str(i)),
+            LitVal::Str(_) | LitVal::Bytes(_) => mk(Obj::Seq(i)),
         };
         m.lits.insert(i, o.clone());
         o
@@ -1295,7 +1295,7 @@ impl Worker {
         let n = self.node(t);
         Ok(match n.kind {
             BVAR => return self.g_var(m, env, n.a),
-            NAT | STR => self.g_lit(m, n.a),
+            NAT | STR | BYTES => self.g_lit(m, n.a),
             k if is_lam(k) => mk(Obj::Clo { term: t, env: self.g_trim(m, t, env), ls }),
             _ => mk(Obj::Th(RefCell::new(Th::Delay(t, self.g_trim(m, t, env), ls)))),
         })
@@ -1466,7 +1466,7 @@ impl Worker {
                     return Ok(v.clone());
                 }
             }
-            Obj::Con { part: false, .. } | Obj::Nat(_) | Obj::Str(_) | Obj::Clo { .. } | Obj::G(_) => return Ok(o),
+            Obj::Con { part: false, .. } | Obj::Nat(_) | Obj::Seq(_) | Obj::Clo { .. } | Obj::G(_) => return Ok(o),
             _ => {}
         }
         let b0 = m.base;
@@ -1542,7 +1542,7 @@ impl Worker {
                 let llr = self.const_ll(t, ls);
                 C::Hd(row, llr)
             }
-            NAT | STR => C::Ob(self.g_lit(m, n.a)),
+            NAT | STR | BYTES => C::Ob(self.g_lit(m, n.a)),
             PROJ => {
                 m.el.push(El::Proj(n.b, self.proj_name(t)));
                 C::Ev(n.a, env, ls)
@@ -1668,6 +1668,11 @@ impl Worker {
                     return Ok(self.g_stuck(m, row, llr, false));
                 }
                 let op = self.env.nat_op(&self.tr, row);
+                if (op == BYTE_SIZE && napp == 1) || (op == BYTE_GET && napp == 2) {
+                    // Delegate to the same checked byte reduction as WHNF.
+                    let f = self.mk_const(row, llr)?;
+                    return self.g_delegate(m, &mk(Obj::G(f)));
+                }
                 if (1..=14).contains(&op) && napp == 2 {
                     let mut xs = Self::g_take_apps(m, 2);
                     let y = xs.pop().unwrap();
@@ -1731,7 +1736,7 @@ impl Worker {
             };
             x = next;
         }
-        if matches!(&*x, Obj::Nat(_) | Obj::Str(_) | Obj::Con { ctor: true, .. }) {
+        if matches!(&*x, Obj::Nat(_) | Obj::Seq(_) | Obj::Con { ctor: true, .. }) {
             return Ok(None);
         }
         let irow = env.known_row(ind);
@@ -1933,16 +1938,7 @@ impl Worker {
                 xs.extend(Self::g_take_apps(m, usize::MAX));
                 C::Ob(mk(Obj::Con { row: *row, llr: *llr, args: xs, ctor: false, part: false }))
             }
-            Obj::Str(i) if !app => {
-                let s = match self.lit(*i) {
-                    LitVal::Str(s) => s.clone(),
-                    _ => unreachable!(),
-                };
-                match self.str_lit_expand(&s)? {
-                    Some(x) => C::Ob(self.g_import(m, x)),
-                    None => return self.g_delegate(m, &o).map(Ok),
-                }
-            }
+            Obj::Seq(_) if !app => return self.g_delegate(m, &o).map(Ok),
             _ => return self.g_delegate(m, &o).map(Ok),
         }))
     }
@@ -2158,14 +2154,8 @@ impl Worker {
                     (self.kvis(2), vec![mk(Obj::Nat(n - 1u32))])
                 }
             }
-            Obj::Str(i) => {
-                let s = match self.lit(*i) {
-                    LitVal::Str(s) => s.clone(),
-                    _ => unreachable!(),
-                };
-                let Some(x) = self.str_lit_expand(&s)? else {
-                    return self.g_iota_kernel(m, row, llr, pre, w);
-                };
+            Obj::Seq(i) => {
+                let x = self.seq_expand(*i)?;
                 let x = self.g_import(m, x);
                 m.fr.push(Fr::Rec { row, llr, pre, major, base: m.base });
                 m.base = m.el.len();
@@ -2384,7 +2374,7 @@ impl Worker {
                     self.stats.gr[7] += 1;
                     let v = match &*o {
                         Obj::Nat(n) => self.mk_nat(n.clone())?,
-                        Obj::Str(i) => self.intern(Val::Lit(*i))?,
+                        Obj::Seq(i) => self.intern(Val::Lit(*i))?,
                         Obj::Con { row, llr, args, .. } => {
                             let xs: ArgVec = args.iter().map(|a| m.exp[&(Rc::as_ptr(a) as usize)]).collect();
                             self.neu(Head::Const(*row, *llr), EMPTY, &xs)?

@@ -29,7 +29,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 mod frames;
 mod ground;
+mod literals;
 mod names;
+mod nat_ops;
+pub(super) use nat_ops::{covered_by_key, validate_nat_ops};
 mod region;
 mod rules;
 pub(crate) mod spines;
@@ -1785,10 +1788,13 @@ macro_rules! sess_tables {
 
 impl Worker {
     pub fn new(env: &'static Env<'static>, shared: &'static Shared, first_fail: &'static AtomicU32, stack_limit: usize, trace: bool) -> Worker {
+        let region = super::env::region();
+        Self::new_in(env, shared, first_fail, stack_limit, trace, (region.take(), region.take()))
+    }
+
+    fn new_in(env: &'static Env<'static>, shared: &'static Shared, first_fail: &'static AtomicU32, stack_limit: usize, trace: bool,
+              (blk, stash_blk): (Cols, Cols)) -> Worker {
         let x = 0u8;
-        // milestone 18: the session's and the scratch arena's slabs
-        let blk = super::env::region().take();
-        let stash_blk = super::env::region().take();
         Worker {
             env,
             m: blk.base,
@@ -3834,6 +3840,7 @@ impl Worker {
             Val::Lit(i) => match self.lit(i) {
                 LitVal::Nat(n) => hmix(19, n.to_u64().unwrap_or(u64::MAX)),
                 LitVal::Str(st) => hmix(23, st.len() as u64),
+                LitVal::Bytes(b) => hmix(37, b.len() as u64),
             },
         };
         self.shash_memo.insert(v, h);
@@ -3870,9 +3877,10 @@ impl Worker {
                 let a = self.shash_term(self.tb(t), env, ls, depth, fuel);
                 hmix(hmix(f, 13), a)
             }
-            NAT | STR => match self.lit(self.ta(t)) {
+            NAT | STR | BYTES => match self.lit(self.ta(t)) {
                 LitVal::Nat(n) => hmix(19, n.to_u64().unwrap_or(u64::MAX)),
                 LitVal::Str(st) => hmix(23, st.len() as u64),
+                LitVal::Bytes(b) => hmix(37, b.len() as u64),
             },
             PROJ => {
                 let x = self.shash_term(self.ta(t), env, ls, depth, fuel);
@@ -4301,7 +4309,7 @@ impl Worker {
                 let e = self.push_arg(self.tb(t), env, ls, env, lb)?;
                 self.eval(lb, e, ls)
             }
-            NAT | STR => self.lit_value(self.ta(t)),
+            NAT | STR | BYTES => self.lit_value(self.ta(t)),
             PROJ => {
                 let s = self.eval(self.ta(t), env, ls)?;
                 self.proj_val(s, self.tb(t), self.proj_name(t))
@@ -4387,7 +4395,7 @@ impl Worker {
         match nd.kind {
             // leaves and binders: eval is eval_node (no loop, no recursion)
             BVAR => self.env_get(env, nd.a),
-            SORT | CONST | NAT | STR => self.eval_node(t, env, ls),
+            SORT | CONST | NAT | STR | BYTES => self.eval_node(t, env, ls),
             k if is_lam(k) || is_pi(k) => self.eval_node(t, env, ls),
             _ => {
                 if self.p1_active && nd.kind == APP {
@@ -5127,48 +5135,6 @@ impl Worker {
             Ok(Some(self.apply(f, p)?))
         }
     }
-    /// The constants of a string literal's expansion: String.ofList,
-    /// List.nil, List.cons, Char and Char.ofNat. They are used like
-    /// written ones (declared before, usable by the declaration), and
-    /// only at the built-ins' types is the expansion a well-typed String
-    /// (`Known::string_expand_ok`). The one check behind the literal's
-    /// type (`lit_type`) and its expansion; the inner `Err` says what is
-    /// missing.
-    fn str_lit_consts(&mut self) -> R<Result<[u32; 5], &'static str>> {
-        let rows = [self.kvis(18), self.kvis(20), self.kvis(21), self.kvis(22), self.kvis(23)];
-        if rows.contains(&NONE) {
-            return Ok(Err("a string literal needs String.ofList, List.nil, List.cons, Char and Char.ofNat declared before it"));
-        }
-        for r in rows {
-            self.check_safety(r)?;
-        }
-        if !self.env.known.string_expand_ok {
-            return Ok(Err("String.ofList, List.nil, List.cons, Char and Char.ofNat are not the built-ins a string literal needs"));
-        }
-        Ok(Ok(rows))
-    }
-    /// String literal to `String.ofList [Char.ofNat c, ...]`.
-    pub fn str_lit_expand(&mut self, s: &str) -> R<Option<V>> {
-        let [ol, nil, cons, ch, chn] = match self.str_lit_consts()? {
-            Ok(rows) => rows,
-            Err(why) => return decline(why),
-        };
-        let l0 = self.ll_intern(&[ZERO]);
-        let chv = self.mk_const(ch, LL_EMPTY)?;
-        let nilc = self.mk_const(nil, l0)?;
-        let mut acc = self.apply(nilc, chv)?;
-        let chars: Vec<char> = s.chars().collect();
-        for c in chars.iter().rev() {
-            let consc = self.mk_const(cons, l0)?;
-            let x = self.mk_nat(BigUint::from(*c as u32))?;
-            let cn = self.mk_const(chn, LL_EMPTY)?;
-            let cv = self.apply(cn, x)?;
-            acc = self.mk_app(consc, &[chv, cv, acc])?;
-        }
-        let f = self.mk_const(ol, LL_EMPTY)?;
-        Ok(Some(self.apply(f, acc)?))
-    }
-
     /// Does the value (as the term it stands for) contain a free variable?
     #[inline(always)]
     pub fn has_fvar(&mut self, v: V) -> bool {
@@ -5411,8 +5377,14 @@ impl Worker {
     fn reduce_nat(&mut self, v: V) -> R<Option<V>> {
         const LAND: usize = 8; // in NAT_OPS
         let Some((row, _, spine)) = self.const_head(v) else { return Ok(None) };
-        if spine == EMPTY || self.env.nat_op(&self.tr, row) == 0 {
+        if spine == EMPTY {
             return Ok(None);
+        }
+        let code = self.env.nat_op(&self.tr, row);
+        match code {
+            0 => return Ok(None),
+            BYTE_SIZE | BYTE_GET => return self.reduce_bytes(code, spine),
+            _ => {}
         }
         // Lean asks for no free variables here. whnf does not (Pestka's
         // natGo): an argument that comes to a literal is a literal, wherever
@@ -5705,13 +5677,11 @@ impl Worker {
     /// Field `idx` of a constructor application.
     fn ctor_field(&mut self, b: V, idx: u32) -> R<Option<V>> {
         let b = if let Val::Lit(i) = self.val(b) {
-            match self.lit(i).clone() {
-                LitVal::Str(s) => match self.str_lit_expand(&s)? {
-                    Some(x) => self.whnf(x)?,
-                    None => return Ok(None),
-                },
-                _ => return Ok(None),
+            if let LitVal::Nat(_) = self.lit(i) {
+                return Ok(None);
             }
+            let x = self.seq_expand(i)?;
+            self.whnf(x)?
         } else {
             b
         };
@@ -5893,15 +5863,15 @@ impl Worker {
         }
         major = self.whnf(major)?;
         if let Val::Lit(i) = self.val(major) {
-            match self.lit(i).clone() {
-                LitVal::Nat(n) => match self.nat_lit_ctor(&n)? {
+            match self.lit(i) {
+                LitVal::Nat(n) => match self.nat_lit_ctor(&n.clone())? {
                     Some(x) => major = x,
                     None => return Ok(None),
                 },
-                LitVal::Str(s) => match self.str_lit_expand(&s)? {
-                    Some(x) => major = self.whnf(x)?,
-                    None => return Ok(None),
-                },
+                LitVal::Str(_) | LitVal::Bytes(_) => {
+                    let x = self.seq_expand(i)?;
+                    major = self.whnf(x)?;
+                }
             }
         }
         let Some((crow, _, mspine)) = self.const_head(major) else { return Ok(None) };
@@ -6731,6 +6701,7 @@ impl Worker {
                                 None => ("bignat", x.bits() / 8),
                             },
                             LitVal::Str(x) => ("str", x.len() as u64),
+                            LitVal::Bytes(x) => ("bytes", x.len() as u64),
                         },
                         Val::Neu { head: Head::Const(..), spine } => (if spine == EMPTY { "const" } else { "capp" }, 0),
                         Val::Neu { head: Head::FVar(_), .. } => ("fvar", 0),
@@ -7991,14 +7962,14 @@ impl Worker {
                 let e = self.push_env(av, env);
                 self.infer(lb, e, ls, check)
             }
-            NAT | STR => {
+            NAT | STR | BYTES => {
                 // Lean's infer_lit: literals entering the kernel are bounded too
                 if let LitVal::Nat(n) = self.lit(self.ta(t)) {
                     if nat_bytes(n) > NAT_MAX_BYTES {
                         return reject(NAT_SIZE_MSG);
                     }
                 }
-                self.lit_type(k == NAT)
+                self.lit_type(k)
             }
             PROJ => {
                 let s = self.ta(t);
@@ -8008,36 +7979,6 @@ impl Worker {
             }
             _ => reject("unknown expression kind"),
         }
-    }
-
-    /// A literal's type: the constant `Nat` (`String`), a use of it like
-    /// one written (issue #5). It must be declared before, usable by the
-    /// declaration (`check_safety`) and the built-in inductive
-    /// (`Known::nat_ok`, `string_ok`), as the literal stands for one.
-    ///
-    /// `string_ok` says nothing of String's constructors, so a string
-    /// literal is a String only as its expansion (`str_lit_expand`), a
-    /// term the file could have written. Its type therefore asks for the
-    /// expansion's constants, declared before and of the built-ins'
-    /// whole types (`str_lit_consts`). Without them the literal would be an element of whatever
-    /// inductive type the file names String, an empty one included.
-    fn lit_type(&mut self, nat: bool) -> R<V> {
-        let name = if nat { "Nat" } else { "String" };
-        let r = self.kvis(if nat { 0 } else { 17 });
-        if r == NONE {
-            return reject(format!("unknown constant {name} (the type of a literal)"));
-        }
-        self.check_safety(r)?;
-        let k = self.env.known;
-        if !(if nat { k.nat_ok } else { k.string_ok }) {
-            return reject(format!("{name} is not the built-in inductive type a literal needs"));
-        }
-        if !nat {
-            if let Err(why) = self.str_lit_consts()? {
-                return reject(why);
-            }
-        }
-        self.mk_const(r, LL_EMPTY)
     }
 
     /// Does the body of Pi closure `w` use its bound variable?
@@ -8439,8 +8380,11 @@ impl Worker {
                 self.intern(Val::Sort(s))?
             }
             Val::Lit(i) => {
-                let nat = matches!(self.lit(i), LitVal::Nat(_));
-                self.lit_type(nat)?
+                self.lit_type(match self.lit(i) {
+                    LitVal::Nat(_) => NAT,
+                    LitVal::Str(_) => STR,
+                    LitVal::Bytes(_) => BYTES,
+                })?
             }
             Val::Clo { term, env, ls } => {
                 if is_lam(self.tk(term)) {
@@ -8648,7 +8592,7 @@ impl Worker {
         };
         match self.val(v) {
             Val::Sort(_) => "Sort".into(),
-            Val::Lit(i) => match self.lit(i) { LitVal::Nat(n) => { let s = n.to_string(); if s.len() > 12 { format!("{}..({}d)", &s[..6], s.len()) } else { s } }, LitVal::Str(_) => "\"..\"".into() },
+            Val::Lit(i) => match self.lit(i) { LitVal::Nat(n) => { let s = n.to_string(); if s.len() > 12 { format!("{}..({}d)", &s[..6], s.len()) } else { s } }, LitVal::Str(_) => "\"..\"".into(), LitVal::Bytes(_) => "b\"..\"".into() },
             Val::Clo { term, .. } => format!("λ[{}]", tn(self, term)),
             Val::CloI { term, .. } => format!("λI[{}]", tn(self, term)),
             Val::Thunk { term, .. } => format!("T[{}]", tn(self, term)),
@@ -9039,7 +8983,7 @@ impl Worker {
                 let y = self.lsub(self.ta(t), ls);
                 l == y || self.lv.equiv_fast(l, y)
             },
-            Val::Lit(i) => (k == NAT || k == STR) && self.lit(i) == self.lit(self.ta(t)),
+            Val::Lit(i) => matches!(k, NAT | STR | BYTES) && self.lit(i) == self.lit(self.ta(t)),
             _ => false,
         }
     }
@@ -9248,7 +9192,7 @@ impl Worker {
                 };
                 ok && self.same_term_walk(na.a, ea, la, nb.a, eb, lb, depth, fuel)
             }
-            NAT | STR => self.lit(na.a) == self.lit(nb.a),
+            NAT | STR | BYTES => self.lit(na.a) == self.lit(nb.a),
             PROJ => {
                 na.b == nb.b
                     && self.same_term(na.a, ea, la, nb.a, eb, lb, depth, fuel)
@@ -11679,10 +11623,10 @@ impl Worker {
     fn string_expansion(&mut self, a: V, b: V) -> R<Option<bool>> {
         for (x, y) in [(a, b), (b, a)] {
             if let Val::Lit(i) = self.val(x) {
-                if let LitVal::Str(s) = self.lit(i).clone() {
+                if let LitVal::Str(_) = self.lit(i) {
                     if let Some((r, _, sp)) = self.const_head(y) {
                         if sp != EMPTY && self.is_known(r, self.env.known.string_of_list) {
-                            let Some(e) = self.str_lit_expand(&s)? else { return Ok(None) };
+                            let e = self.seq_expand(i)?;
                             let e = self.whnf(e)?;
                             return Ok(Some(self.defeq(e, y)?));
                         }

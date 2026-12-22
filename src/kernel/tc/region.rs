@@ -414,6 +414,7 @@ impl Worker {
                         hmix(hmix(hmix(2, n.bits()), lo), hi)
                     }
                     LitVal::Str(st) => hmix(3, st.len() as u64 ^ (i as u64) << 32),
+                    LitVal::Bytes(b) => hmix(13, b.len() as u64 ^ (i as u64) << 32),
                 },
                 Val::Clo { term, env, ls } => hmix(hmix(hmix(4, term as u64), ls as u64), self.ekey(env, fuel)),
                 Val::CloI { term, env, ls } => hmix(hmix(hmix(5, term as u64), ls as u64), self.ekey(env, fuel)),
@@ -1239,9 +1240,12 @@ impl Worker {
                 Rcp::Lit(old, l) => {
                     let n = match l {
                         LitVal::Nat(n) => self.mk_nat(n),
-                        LitVal::Str(s) => {
+                        l @ (LitVal::Str(_) | LitVal::Bytes(_)) => {
                             let i = self.env.lits.len() as u32 + self.wlits.len() as u32;
-                            self.wlits.push(LitVal::Str(s));
+                            if let LitVal::Bytes(b) = &l {
+                                self.wlit_bytes += b.len();
+                            }
+                            self.wlits.push(l);
                             self.intern(Val::Lit(i))
                         }
                     };
@@ -1862,18 +1866,21 @@ fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
     // worker its own pair of block arenas (room for 11 workers), even when
     // tests run concurrently.
-    static ENV: std::sync::OnceLock<Env<'static>> = std::sync::OnceLock::new();
-    let env = ENV.get_or_init(|| {
+    static ENV: std::sync::OnceLock<&'static Env<'static>> = std::sync::OnceLock::new();
+    static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
+    let shared = |env: &Env| &*Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
+    let env = *ENV.get_or_init(|| {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_nat_shift_mask.ndjson");
         let (bytes, _) = susz::pack::pack_to_vec(path, &susz::pack::Options { threads: 1 }).unwrap();
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
         region().layout(env.main.len(), 11).unwrap();
+        let env = &*Box::leak(Box::new(env));
+        validate_nat_ops(env, shared(env), &FIRST_FAIL, 64 << 20, 48 << 20, None);
         env
     });
-    let shared = Box::leak(Box::new(Shared::new(env.main.len(), env.consts.len())));
-    static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
+    let shared = shared(env);
     let mut w = Worker::new(env, shared, &FIRST_FAIL, 1 << 20, false);
     w.reset(0);
     w.reg_poison = false;
