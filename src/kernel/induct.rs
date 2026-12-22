@@ -69,8 +69,16 @@ struct BlockFlags {
     k: bool,
 }
 
-/// Milestone 24s: a syntactic closure, compared structurally (binder names
-/// and binder infos aside, as Lean's `Expr.eqv`): a term under an
+/// Both Lean equalities compare let_nondep (kernel/expr_eq_fn.cpp).
+/// Only replace_if_nested uses is_equal(..., true), including binder
+/// names and info. Lean.Replay compares recursors with Expr.eqv.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SxEq {
+    Nested,
+    Replay,
+}
+
+/// A syntactic closure, compared structurally: a term under an
 /// environment of values and a level substitution, or a value read back as
 /// the term it stands for (a variable as itself, a thunk as its term, a
 /// neutral value as its head applied to its spine). Nothing is reduced.
@@ -126,7 +134,7 @@ pub struct IndMemo {
     occ: rustc_hash::FxHashMap<(u32, u32, u32), bool>,
     occv: rustc_hash::FxHashMap<u32, bool>,
     scan: rustc_hash::FxHashSet<(u32, u32, u32, u32)>,
-    eq: rustc_hash::FxHashSet<(Sx, Sx)>,
+    eq: rustc_hash::FxHashSet<(SxEq, Sx, Sx)>,
     /// memoizing (after `LIMIT` walk steps in the block: small blocks
     /// walk less than the tables cost)
     on: bool,
@@ -148,7 +156,7 @@ impl IndMemo {
     /// Milestone 37: bytes held (room included)
     pub fn held_bytes(&self) -> usize {
         self.occ.capacity() * 14 + self.occv.capacity() * 6 + self.scan.capacity() * 17
-            + self.eq.capacity() * (std::mem::size_of::<(Sx, Sx)>() + 1)
+            + self.eq.capacity() * (std::mem::size_of::<(SxEq, Sx, Sx)>() + 1)
     }
 }
 /// release-da memoizes from the first step, so the gates (small blocks)
@@ -636,9 +644,9 @@ impl Worker {
             let ti = ti.clone();
             for i in 0..ti.pargs.len() {
                 if ti.aux {
-                    // milestone 24s: an auxiliary type is its parameters as
-                    // terms (Lean compares the occurrences with `==`)
-                    if !self.sx_eq(Sx::V(args[i]), Sx::V(ti.pargs[i]))? {
+                    // Identify the auxiliary type before comparing any
+                    // exported induction hypothesis with its motive.
+                    if !self.sx_compare(SxEq::Nested, Sx::V(args[i]), Sx::V(ti.pargs[i]))? {
                         continue 'types;
                     }
                 } else {
@@ -803,7 +811,7 @@ impl Worker {
             let pargs = ti.pargs.clone();
             let mut same = true;
             for i in 0..ps.len() {
-                if !self.sx_eq(Sx::V(ps[i]), Sx::V(pargs[i]))? {
+                if !self.sx_compare(SxEq::Nested, Sx::V(ps[i]), Sx::V(pargs[i]))? {
                     same = false;
                     break;
                 }
@@ -1587,10 +1595,9 @@ impl Worker {
             }
             let ti = ti.clone();
             let mut same = true;
-            // milestone 24s: equal as terms (Lean's replace_if_nested looks
-            // the occurrence up with `==`), not definitionally
+            // Lean's replace_if_nested compares the parameter syntax exactly.
             for i in 0..ds.len() {
-                if !self.sx_eq(Sx::V(ds[i]), Sx::V(ti.pargs[i]))? {
+                if !self.sx_compare(SxEq::Nested, Sx::V(ds[i]), Sx::V(ti.pargs[i]))? {
                     same = false;
                     break;
                 }
@@ -2729,8 +2736,18 @@ impl Worker {
             }
     }
 
-    /// Structural equality of `x` and `y`, binder names and infos aside.
+    /// Binder names compare by Lean name, even for duplicate name records.
+    fn binder_name(&self, t: u32) -> u32 {
+        let names = &self.env.binder_names;
+        names.binary_search_by_key(&t, |&(id, _)| id).map_or(0, |i| names[i].1)
+    }
+
+    /// The replay comparison of exported and generated recursor syntax.
     fn sx_eq(&mut self, x: Sx, y: Sx) -> R<bool> {
+        self.sx_compare(SxEq::Replay, x, y)
+    }
+
+    fn sx_compare(&mut self, mode: SxEq, x: Sx, y: Sx) -> R<bool> {
         if x == y {
             return Ok(true);
         }
@@ -2741,21 +2758,21 @@ impl Worker {
             return Ok(true);
         }
         if !self.ind_memo.use_memo() {
-            return self.sx_eq_go(x, y);
+            return self.sx_eq_go(mode, x, y);
         }
-        if self.ind_memo.eq.contains(&(x, y)) {
+        if self.ind_memo.eq.contains(&(mode, x, y)) {
             #[cfg(debug_assertions)]
-            assert!(self.sx_eq_go(x, y)?, "structural equality memo: a pair found equal is not");
+            assert!(self.sx_eq_go(mode, x, y)?, "structural equality memo: a pair found equal is not");
             return Ok(true);
         }
-        let b = self.sx_eq_go(x, y)?;
+        let b = self.sx_eq_go(mode, x, y)?;
         if b {
-            self.ind_memo.eq.insert((x, y));
+            self.ind_memo.eq.insert((mode, x, y));
         }
         Ok(b)
     }
 
-    fn sx_eq_go(&mut self, x: Sx, y: Sx) -> R<bool> {
+    fn sx_eq_go(&mut self, mode: SxEq, x: Sx, y: Sx) -> R<bool> {
         if let (Sx::T(a, _, la), Sx::T(b, _, lb)) = (x, y) {
             if a == b && la == lb && self.trng(a) == 0 {
                 return Ok(true);
@@ -2768,11 +2785,11 @@ impl Worker {
             }
             let Some((hx, ax)) = self.sx_view(x)? else { return Ok(false) };
             let Some((hy, ay)) = self.sx_view(y)? else { return Ok(false) };
-            if ax.len() != ay.len() || !self.sx_eq(hx, hy)? {
+            if ax.len() != ay.len() || !self.sx_compare(mode, hx, hy)? {
                 return Ok(false);
             }
             for i in 0..ax.len() {
-                if !self.sx_eq(ax[i], ay[i])? {
+                if !self.sx_compare(mode, ax[i], ay[i])? {
                     return Ok(false);
                 }
             }
@@ -2783,28 +2800,37 @@ impl Worker {
             (Atom::FVar(a), Atom::FVar(b)) => a == b,
             (Atom::Sort(a), Atom::Sort(b)) => a == b,
             (Atom::Lit(a), Atom::Lit(b)) => self.sx_lit_eq(a, b),
-            (Atom::Proj(sa, ia, xa), Atom::Proj(sb, ib, xb)) => sa == sb && ia == ib && self.sx_eq(xa, xb)?,
+            (Atom::Proj(sa, ia, xa), Atom::Proj(sb, ib, xb)) => sa == sb && ia == ib && self.sx_compare(mode, xa, xb)?,
             (Atom::Bind(ta, ea, la), Atom::Bind(tb, eb, lb)) => {
-                if is_pi(self.tk(ta)) != is_pi(self.tk(tb)) {
+                let same = match mode {
+                    SxEq::Nested => self.tk(ta) == self.tk(tb) && self.same_name(self.binder_name(ta), self.binder_name(tb)),
+                    SxEq::Replay => is_pi(self.tk(ta)) == is_pi(self.tk(tb)),
+                };
+                if !same {
                     return Ok(false);
                 }
-                if !self.sx_eq(Sx::T(self.ta(ta), ea, la), Sx::T(self.ta(tb), eb, lb))? {
+                if !self.sx_compare(mode, Sx::T(self.ta(ta), ea, la), Sx::T(self.ta(tb), eb, lb))? {
                     return Ok(false);
                 }
                 let v = self.sx_var()?;
                 let (ea2, eb2) = (self.push_env(v, ea), self.push_env(v, eb));
-                self.sx_eq(Sx::T(self.tb(ta), ea2, la), Sx::T(self.tb(tb), eb2, lb))?
+                self.sx_compare(mode, Sx::T(self.tb(ta), ea2, la), Sx::T(self.tb(tb), eb2, lb))?
             }
             (Atom::Let(ta, ea, la), Atom::Let(tb, eb, lb)) => {
-                if !self.sx_eq(Sx::T(self.ta(ta), ea, la), Sx::T(self.ta(tb), eb, lb))?
-                    || !self.sx_eq(Sx::T(self.tb(ta), ea, la), Sx::T(self.tb(tb), eb, lb))?
+                // Both terms belong to inductive declarations in MAIN.
+                let (na, ba, da) = self.env.side.lets[self.let_index(ta) as usize];
+                let (nb, bb, db) = self.env.side.lets[self.let_index(tb) as usize];
+                if da != db || (mode == SxEq::Nested && !self.same_name(na, nb)) {
+                    return Ok(false);
+                }
+                if !self.sx_compare(mode, Sx::T(self.ta(ta), ea, la), Sx::T(self.ta(tb), eb, lb))?
+                    || !self.sx_compare(mode, Sx::T(self.tb(ta), ea, la), Sx::T(self.tb(tb), eb, lb))?
                 {
                     return Ok(false);
                 }
                 let v = self.sx_var()?;
                 let (ea2, eb2) = (self.push_env(v, ea), self.push_env(v, eb));
-                let (ba, bb) = (self.let_body(ta), self.let_body(tb));
-                self.sx_eq(Sx::T(ba, ea2, la), Sx::T(bb, eb2, lb))?
+                self.sx_compare(mode, Sx::T(ba, ea2, la), Sx::T(bb, eb2, lb))?
             }
             _ => false,
         })

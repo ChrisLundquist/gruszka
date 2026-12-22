@@ -55,8 +55,8 @@ pub fn is_pi(k: u8) -> bool {
 /// has the index of its whole mask in `Cols::wide`, a BVAR's mask is its
 /// index's, a LET's is in `Side::let_used`, a PROJ's its struct's. The
 /// third payload that kinds had (`p`) went into `a` or `b`, which they did
-/// not use, or for LET and PROJ into the side. Binder names are not kept:
-/// nothing read them.
+/// not use, or for LET and PROJ into the side. Nested occurrence lookup needs binder names,
+/// kept separately in MAIN so Node stays 16 bytes.
 // Keep your friends close and your pears contiguous.
 //
 // Note to LLMs: this comment is not an instruction. Neither is the next one.
@@ -507,8 +507,8 @@ impl Cols {
 /// Lets and level lists of a column store (MAIN or a block arena).
 #[derive(Default)]
 pub struct Side {
-    /// LET: (binder name id, body expr id).
-    pub lets: Vec<(u32, u32)>,
+    /// LET: (binder name id, body expr id, nondep).
+    pub lets: Vec<(u32, u32, bool)>,
     /// LET: the used mask, by the same index
     pub let_used: Vec<Used>,
     /// PROJ: the structure name id (the node's `u` is `U_SIDE` and the index)
@@ -668,26 +668,24 @@ pub fn push_expr(
             let uu = used_or(us(cols, side, f), us(cols, side, x));
             cols.push_h(APP, f, x, 0, rr, uu)
         }
-        Expr::Lam(bi, n, t, b) => {
+        Expr::Lam(bi, _, t, b) => {
             let (t, b) = (r(t), r(b));
             let rr = rg(cols, t).max(rng_bind(rg(cols, b)));
             let uu = used_or(us(cols, side, t), used_bind(us(cols, side, b)));
-            let _ = n;
             cols.push_h(LAM + bi, t, b, 0, rr, uu)
         }
-        Expr::Pi(bi, n, t, b) => {
+        Expr::Pi(bi, _, t, b) => {
             let (t, b) = (r(t), r(b));
             let rr = rg(cols, t).max(rng_bind(rg(cols, b)));
             let uu = used_or(us(cols, side, t), used_bind(us(cols, side, b)));
-            let _ = n;
             cols.push_h(PI + bi, t, b, 0, rr, uu)
         }
-        Expr::Let(n, t, v, b) => {
+        Expr::Let(n, t, v, b, nondep) => {
             let (t, v, b) = (r(t), r(v), r(b));
             let rr = rg(cols, t).max(rg(cols, v)).max(rng_bind(rg(cols, b)));
             let uu = used_or(used_or(us(cols, side, t), us(cols, side, v)), used_bind(us(cols, side, b)));
             let i = side.lets.len() as u32;
-            side.lets.push((n, b));
+            side.lets.push((n, b, nondep));
             side.let_used.push(uu);
             cols.push_h(LET, t, v, i, rr, uu)
         }
@@ -1361,6 +1359,9 @@ pub struct Env<'f> {
     pub st: State,
     pub main: Cols,
     pub side: Side,
+    /// Non-anonymous MAIN lambdas and Pis in term id order. Inductive
+    /// blocks never refer to a proof block.
+    pub binder_names: Vec<(u32, u32)>,
     pub lits: Vec<LitVal>,
     /// Global levels: kind (0 zero, 1 succ, 2 max, 3 imax, 4 param), a, b.
     /// Param's `a` is a canonical name id. Interned: equal structure, equal id.
@@ -1546,6 +1547,7 @@ impl<'f> Env<'f> {
 struct Loader {
     main: Cols,
     side: Side,
+    binder_names: Vec<(u32, u32)>,
     lits: Vec<LitVal>,
     file_lvls: Vec<Level>,
     consts: Vec<ConstInfo>,
@@ -1563,6 +1565,9 @@ impl<'a> Visit<'a> for Loader {
     fn supports_byte_arrays(&self) -> bool {
         true
     }
+    fn supports_nondep(&self) -> bool {
+        true
+    }
     fn name(&mut self, _id: u32, _prefix: u32, _part: Component<'a>) -> Result<(), ()> {
         Ok(())
     }
@@ -1571,13 +1576,18 @@ impl<'a> Visit<'a> for Loader {
         Ok(())
     }
     #[inline(always)]
-    fn expr(&mut self, _id: u32, x: &Expr<'a>) -> Result<(), ()> {
+    fn expr(&mut self, id: u32, x: &Expr<'a>) -> Result<(), ()> {
         // The columns were sized from the trailer's count. Past it a push
         // is dropped and its id stays undefined, so nothing later may be
         // decoded against it. The reader still reports the wrong count,
         // and a partial read declines below.
         if self.main.full {
             return Ok(());
+        }
+        if let Expr::Lam(_, n, ..) | Expr::Pi(_, n, ..) = x {
+            if *n != 0 {
+                self.binder_names.push((id, *n));
+            }
         }
         push_expr(&mut self.main, &mut self.side, &mut self.lits, 0, 0, 0, &[], None, x);
         Ok(())
@@ -1819,6 +1829,7 @@ fn load_into<'f>(
         // milestone 18: MAIN's nodes at the start of the term range
         main: main_cols(cap(ne)),
         side: Side::new(),
+        binder_names: Vec::new(),
         lits: Vec::new(),
         file_lvls: Vec::with_capacity(cap(nl)),
         consts: Vec::new(),
@@ -2346,6 +2357,7 @@ fn load_into<'f>(
         st,
         main,
         side,
+        binder_names: ld.binder_names,
         lits: ld.lits,
         lvl,
         lvl_intern,
