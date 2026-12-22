@@ -25,6 +25,9 @@ fn occurrence_lookup_and_recursor_replay() {
     for case in ["binder_name", "shared", "shared_let", "replay_binder", "replay_let_name"] {
         checker(&[&format!("tests/adv/good_nested_{case}.ndjson"), "1"], 0, "accepted");
     }
+    // the let that is compared lies in a proof
+    checker(&["tests/adv/good_ind_proof_let.ndjson", "1"], 0, "accepted");
+    checker(&["tests/adv/bad_ind_proof_let.ndjson", "1"], 1, "rejected:");
     for case in ["replay_nondep", "replay_let"] {
         checker(&[&format!("tests/adv/bad_nested_{case}.ndjson"), "1"], 1, "rejected:");
     }

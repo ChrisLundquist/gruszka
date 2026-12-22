@@ -2823,9 +2823,10 @@ impl Worker {
                 self.sx_compare(mode, Sx::T(self.tb(ta), ea2, la), Sx::T(self.tb(tb), eb2, lb))?
             }
             (Atom::Let(ta, ea, la), Atom::Let(tb, eb, lb)) => {
-                // Both terms belong to inductive declarations in MAIN.
-                let (na, ba, da) = self.env.side.lets[self.let_index(ta) as usize];
-                let (nb, bb, db) = self.env.side.lets[self.let_index(tb) as usize];
+                // Either can come from a proof: a field's type is reduced
+                // to find an induction hypothesis, and that opens theorems.
+                let (na, ba, da) = self.let_parts(ta);
+                let (nb, bb, db) = self.let_parts(tb);
                 if da != db || (mode == SxEq::Nested && !self.same_name(na, nb)) {
                     return Ok(false);
                 }

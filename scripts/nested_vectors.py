@@ -1,4 +1,5 @@
-"""Run with python3 scripts/nested_vectors.py and Lean 4.38.0-rc1 on PATH.
+"""Run with python3 scripts/nested_vectors.py and Lean 4.38.0-rc1 on PATH;
+the argument `proof`, with Lean 4.36.0 on PATH, makes the ind_proof_let pair.
 
 Use the kernel's own counts, motives, minor premises and rules. In this
 exporter --export-mdata keeps nondep, but Expr.eqv still shares nodes up
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 TESTS = Path(__file__).resolve().parents[1] / "tests"
@@ -149,6 +151,23 @@ def generate(work):
         bad.save(f"bad_nested_merged_{label}")
 
 
+def generate_proof(work):
+    shutil.copyfile(TESTS / "adv-base" / "ProofLet.lean", work / "ProofLet.lean")
+    subprocess.run(["lean", "-o", "ProofLet.olean", "ProofLet.lean"], cwd=work, check=True)
+    lib = subprocess.check_output(["lean", "--print-libdir"], text=True).strip()
+    data = subprocess.check_output(
+        ["leanexport", "ProofLet", "--", "ProofLet", "--export-mdata"], cwd=work,
+        env=dict(os.environ, LEAN_PATH=os.pathsep.join([".", lib])), text=True)
+    rows = [json.loads(line) for line in data.splitlines()]
+    # The last nondep let is the recursor's copy of the one in the proof.
+    lets = [r["letE"] for r in rows if "letE" in r and r["letE"]["nondep"]]
+    assert len(lets) == 2
+    for case, nondep in (("good_ind_proof_let", True), ("bad_ind_proof_let", False)):
+        lets[-1]["nondep"] = nondep
+        (TESTS / "adv" / f"{case}.ndjson").write_text(
+            "".join(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n" for r in rows))
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
-        generate(Path(work))
+        (generate_proof if sys.argv[1:] == ["proof"] else generate)(Path(work))

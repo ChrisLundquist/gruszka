@@ -2932,8 +2932,13 @@ impl Worker {
     }
     /// LET body.
     pub fn let_body(&self, t: u32) -> u32 {
+        self.let_parts(t).1
+    }
+    /// LET: binder name id, body, nondep.
+    #[inline(always)]
+    pub fn let_parts(&self, t: u32) -> (u32, u32, bool) {
         let i = self.let_index(t) as usize;
-        if t < self.mlen { self.env.side.lets[i].1 } else { self.blk_side.lets[i].1 }
+        if t < self.mlen { self.env.side.lets[i] } else { self.blk_side.lets[i] }
     }
 
     /// Level list of a CONST term or a pool entry.
