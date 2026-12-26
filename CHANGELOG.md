@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `gruszka --version` (or `-V`) prints the version. Asked for by Markus
+  Pattung ([@shaivsaga](https://github.com/shaivsaga)).
+
 ## 0.4.2
 
 An export that declares the anonymous name is declined, no longer rejected:

@@ -788,9 +788,15 @@ usage: gruszka [OPTIONS] FILE [WORKERS]
   --kompot-sample N   with --drink, how many carried declarations to check anyway (default 1%, at least 20; 0 for none)
   --kompot-seed S     with --drink, the seed that picks the sample (default: from the clock; the seed used is printed)
   --kompot-trap K --only NAME   a test of Kompot traces: check NAME with reads outside its trace in K made to fail
-  --help      this help";
+  --help      this help
+  --version   the version (only as the one argument)";
 
 pub fn run() {
+    // only alone: with a file beside it, status 0 would read as accepted
+    if std::env::args().len() == 2 && std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
+        println!("gruszka {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
         println!("{HELP}");
         std::process::exit(0);
