@@ -8,6 +8,8 @@
 #   list_good.ndjson  chars : L := cons z (cons z (... nil)), N = 1000000 conses (accepted;
 #                     milestone 45: CFSG's RG.chars, a 791 K-element List Char literal)
 #   list_bad.ndjson   the same with the innermost element of the wrong type (rejected)
+#   open_good.ndjson  f : N -> N := fun x => s (s (.. x)), N = 20000 applications (accepted)
+#   open_bad.ndjson   the same with an innermost argument of the wrong type (rejected)
 # usage: python3 scripts/deep_vectors.py OUTDIR
 import os, sys
 here = os.path.dirname(os.path.abspath(__file__))
@@ -78,8 +80,21 @@ def lst(n, kind, path):
     w.defn(nm("chars"), cL, body, h={"regular": 1})
     w.save(path)
 
+def opened(n, kind, path):
+    w = from_base(os.path.join(here, "..", "tests", "adv-base", "n.base"))
+    cN = w.const(1); s = w.const(3); one = w.succ(0)
+    x = w.name("x"); A = w.name("A"); w.axiom(A, w.sort(one))
+    body = w.bvar(0)
+    for _ in range(n):
+        body = w.app(s, body)
+    d = cN if kind == "good" else w.const(A)
+    w.defn(w.name("f"), w.pi(x, d, cN), w.lam(x, d, body), h={"regular": 1})
+    w.save(path)
+
 lets(300000, os.path.join(outd, "lets_bad.ndjson"))
 lst(1000000, "good", os.path.join(outd, "list_good.ndjson"))
 lst(1000000, "bad", os.path.join(outd, "list_bad.ndjson"))
 acc(20, "bad", os.path.join(outd, "acc_bad.ndjson"))
 acc(20, "good", os.path.join(outd, "acc_good.ndjson"))
+opened(20000, "good", os.path.join(outd, "open_good.ndjson"))
+opened(20000, "bad", os.path.join(outd, "open_bad.ndjson"))

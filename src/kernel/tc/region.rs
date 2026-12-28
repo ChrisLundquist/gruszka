@@ -1919,7 +1919,7 @@ fn binary_neutrals_find_both_argument_orders_and_forget_cut_slots() {
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 11 workers), even when
+    // worker its own pair of block arenas (room for 14 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<&'static Env<'static>> = std::sync::OnceLock::new();
     static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -1930,7 +1930,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 11).unwrap();
+        region().layout(env.main.len(), 14).unwrap();
         let env = &*Box::leak(Box::new(env));
         validate_nat_ops(env, shared(env), &FIRST_FAIL, 64 << 20, 48 << 20, None);
         env
@@ -2047,4 +2047,100 @@ fn generation_wrap_forgets_cached_applications_after_a_cut() {
     let new = w.thunk(app, env, 0).unwrap();
     assert_ne!(new, reused);
     assert!(matches!(w.val(new), Val::Neu { .. }));
+}
+
+/// `Nat.succ #0`, a block term.
+fn succ_of_var(w: &mut Worker) -> u32 {
+    let succ = w.env.known_row(w.env.known.nat_succ);
+    let f = (0..w.mlen).find(|&t| w.tk(t) == CONST && w.row_of(w.ta(t)) == succ).unwrap();
+    let z = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
+    let t = w.blk.base + w.blk.len() as u32;
+    w.blk.push(APP, f, z, 0, 1, 1);
+    t
+}
+/// An environment of one variable of the inductive type `canon`.
+fn one_var(w: &mut Worker, canon: u32) -> u32 {
+    let row = w.env.known_row(canon);
+    let ty = w.mk_const(row, 0).unwrap();
+    let x = w.fresh(ty).unwrap();
+    w.push_env(x, EMPTY)
+}
+
+#[test]
+fn a_new_session_forgets_types_kept_by_value() {
+    let mut w = rollback_worker();
+    let (nat, bool_) = (w.env.known.nat, w.env.known.bool);
+    w.reset(1);
+    w.p1_active = true;
+    let generation = w.cgen;
+    let env = one_var(&mut w, nat);
+    let t = succ_of_var(&mut w);
+    w.infer(t, env, 0, true).unwrap();
+    let good = w.thunk(t, env, 0).unwrap();
+    assert_eq!(w.chk[good as usize].1, w.cur_lp);
+
+    // a new session, handed the same generation, makes the same ids
+    w.gen_top = u32::MAX;
+    w.cgen = u32::MAX;
+    w.sess_end = true;
+    w.reset(2);
+    w.p1_active = true;
+    assert_eq!(w.cgen, generation);
+    let env2 = one_var(&mut w, bool_);
+    let t2 = succ_of_var(&mut w);
+    assert_eq!((t2, env2), (t, env));
+    assert!(w.infer(t2, env2, 0, true).is_err(), "Nat.succ of a Bool");
+    assert_eq!(w.thunk(t2, env2, 0).unwrap(), good, "the id is used again");
+}
+
+#[test]
+fn a_scratch_declaration_sees_no_types_kept_by_value() {
+    let mut w = rollback_worker();
+    let (nat, bool_) = (w.env.known.nat, w.env.known.bool);
+    w.sess_end = true;
+    w.reset(1);
+    w.p1_active = true;
+    let env = one_var(&mut w, nat);
+    let t = succ_of_var(&mut w);
+    let ty = w.infer(t, env, 0, true).unwrap();
+    let good = w.thunk(t, env, 0).unwrap();
+
+    w.enter_scratch();
+    let env2 = one_var(&mut w, bool_);
+    let t2 = succ_of_var(&mut w);
+    assert!(w.infer(t2, env2, 0, true).is_err(), "Nat.succ of a Bool");
+    assert_eq!(w.thunk(t2, env2, 0).unwrap(), good, "the id is used again");
+    w.leave_scratch();
+    assert_eq!(w.chk[good as usize], (ty, w.cur_lp), "the session's own again");
+}
+
+#[test]
+fn nested_rollbacks_forget_types_kept_by_value() {
+    let mut w = rollback_worker();
+    w.sess_end = true;
+    w.reset(1);
+    w.p1_active = true;
+    let (nat, bool_) = (w.env.known.nat, w.env.known.bool);
+    let root = w.mk_nat(BigUint::zero()).unwrap();
+    let row = w.env.known_row(bool_);
+    w.mk_const(row, 0).unwrap();
+    let t = succ_of_var(&mut w);
+    let kept = one_var(&mut w, nat);
+    let ty = w.infer(t, kept, 0, true).unwrap();
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mark = w.reg_open_marks();
+        let e = one_var(&mut w, nat);
+        open.push((mark, w.thunk(t, e, 0).unwrap()));
+        w.infer(t, e, 0, true).unwrap();
+    }
+    while let Some((mark, old)) = open.pop() {
+        w.reg_cut(&mark, vec![], root).unwrap();
+        // the id given back is taken by an application that has no type
+        let e = one_var(&mut w, bool_);
+        assert_eq!(w.thunk(t, e, 0).unwrap(), old);
+        assert!(w.infer(t, e, 0, true).is_err(), "Nat.succ of a Bool");
+    }
+    let v = w.thunk(t, kept, 0).unwrap();
+    assert_eq!(w.chk[v as usize], (ty, w.cur_lp), "older than the regions: kept");
 }

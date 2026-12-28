@@ -1438,6 +1438,10 @@ pub struct Worker {
     /// then verify the environment before reading the result. A new
     /// session or a region rollback invalidates both via cgen.
     ifr: Vec<[u32; 6]>,
+    /// per value id: the checked type of the open application that is this
+    /// value, and the level parameter list it was checked under (NONE: not
+    /// checked yet), see `type_by_value`
+    chk: Vec<(V, u32)>,
     /// perf/rpylean-gap: check-mode inferences by signature and used
     /// entries (`sh_get`): [tag, generation, u, ls, lp, term, lowest
     /// variable, type]
@@ -1751,6 +1755,7 @@ struct Stash {
     /// yet). It lives here only, not in `env_map`: on Mathlib 42% of
     /// env_map's probes were for such a one-entry environment.
     senv: Vec<u32>,
+    chk: Vec<(V, u32)>,
     eslots: Slab<u32>,
     ftab: frames::FrameTab,
     fv_ty: Vec<V>,
@@ -1782,7 +1787,7 @@ struct Stash {
 
 macro_rules! sess_tables {
     ($m:ident) => {
-        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, senv, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, stab, ctab, wlit_bytes, uenv_next)
+        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, senv, chk, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, stab, ctab, wlit_bytes, uenv_next)
     };
 }
 
@@ -1912,6 +1917,7 @@ impl Worker {
             canon_own: Default::default(),
             dmm: DmMasks::for_shift(dm_shift(shared.active.load(Ordering::Relaxed))),
             ifr: vec![[0; 6]; 1usize << (IFR_BITS as i32 + DM_MAX)],
+            chk: Vec::new(),
             shr: vec![[0; 8]; if sh_budget() != 0 { 1usize << (SHR_BITS as i32 + DM_MAX) } else { 1 }],
             sh_left: 0,
             sh_todo: Vec::new(),
@@ -2118,6 +2124,7 @@ impl Worker {
             + vb(&self.wlits)
             + vb(&self.blits)
             + vb(&self.vals)
+            + vb(&self.chk)
             + self.sp.bytes()
             + vb(&self.projs)
             + vb(&self.eloc)
@@ -2338,6 +2345,7 @@ impl Worker {
         clear_slab(&mut self.eloc);
         clear_vec(&mut self.kid);
         clear_vec(&mut self.senv);
+        clear_vec(&mut self.chk);
         clear_slab(&mut self.eslots);
         self.ftab.clear(keep_bytes());
         clear_vec(&mut self.fv_ty);
@@ -7182,6 +7190,21 @@ impl Worker {
                 }
                 return Ok(f[4]);
             }
+            // (ls = 0: a substituted level has the value of another one, its
+            // own parameters checked only when it is inferred itself)
+            if check && ls == 0 && self.p1_active && self.reg_vm == 0 && self.tk(t) == APP {
+                let (v, hit) = self.type_by_value(t, env)?;
+                if let Some(ty) = hit {
+                    self.ifr_put(fi, t, env, 0, ty, true);
+                    return Ok(ty);
+                }
+                if STATS { self.stats.infer_misses += 1; }
+                if KNOBS { self.sh_branch = 1; }
+                let r = if env == self.kb_env { self.infer_known(t, env)? } else { self.infer_core_c(t, env, 0, true)? };
+                self.ifr_put(fi, t, env, 0, r, true);
+                self.keep_by_value(v, r);
+                return Ok(r);
+            }
             // a term reading every entry of its environment gains nothing
             // from the used-entries key (the environment is hash-consed:
             // equal entries, one id, covered by the front). On Mathlib
@@ -7322,6 +7345,43 @@ impl Worker {
         icache_put(&mut self.infer_cache, ikey2(t, env, ls), r, check, self.cur_lp);
             self.ulog(Undo::Infer(ikey2(t, env, ls)));
         Ok(r)
+    }
+
+    /// The checked type of an open application, kept under the id of the
+    /// value the term makes (`thunk`: nothing is reduced and no argument
+    /// dropped, so one id is one application, however its term is shared).
+    /// Not in a region: only a rollback gives ids back within a session, and
+    /// never one made before the region, so an entry holds until the session
+    /// ends. (Kept in a direct-mapped table instead, RH's walls inferred
+    /// evicted subterms again and again: 9 GB with 4 K slots.)
+    /// (The inference on a miss is `infer_full`'s: one frame less per level
+    /// of nested applications.)
+    #[inline(never)]
+    fn type_by_value(&mut self, t: u32, env: u32) -> R<(V, Option<V>)> {
+        let v = self.thunk(t, env, 0)?;
+        if let Some(&(ty, lp)) = self.chk.get(v as usize)
+            && lp == self.cur_lp
+        {
+            if STATS { self.stats.infer_hits += 1; }
+            // release-da: every hit inferred again, the types equal
+            #[cfg(debug_assertions)]
+            {
+                let w = self.infer_core(t, env, 0, true)?;
+                assert!(self.defeq(ty, w)?, "inference by value: term {t} in {env}: a type not the inferred one");
+            }
+            return Ok((v, Some(ty)));
+        }
+        Ok((v, None))
+    }
+    #[inline(never)]
+    fn keep_by_value(&mut self, v: V, ty: V) {
+        if self.reg_vm == 0 {
+            let i = v as usize;
+            if i >= self.chk.len() {
+                self.chk.resize(i + 1024, (NONE, NONE));
+            }
+            self.chk[i] = (ty, self.cur_lp);
+        }
     }
 
     /// A type into the inference front's slot `i`, with icache_put's rule:
