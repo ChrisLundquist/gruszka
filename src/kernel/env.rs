@@ -113,6 +113,11 @@ pub struct Region {
 unsafe impl Sync for Region {}
 unsafe impl Send for Region {}
 
+/// The most words the level lists of MAIN hold: an offset fits below the
+/// two bits of `tc::LL_SIDE`.
+const LL_WORDS: usize = 1 << 30;
+const _: () = assert!(LL_WORDS as u32 & super::tc::LL_SIDE == 1 << 30 && LL_WORDS == (!super::tc::LL_SIDE as usize) + 1);
+
 /// Ids at or past this are not term ids (LL_POOL).
 pub const ID_LIMIT: u64 = 1 << 31;
 const ID_SPACE: usize = 1 << 32;
@@ -655,7 +660,7 @@ pub fn push_expr(
             let off = if ls.is_empty() {
                 0
             } else {
-                let off = side.lvls.len() as u32;
+                let off = u32::try_from(side.lvls.len()).expect("level lists past 2^32 words");
                 side.lvls.push(ls.len() as u32);
                 side.lvls.extend(ls.iter().map(lmap));
                 off
@@ -1936,6 +1941,11 @@ fn load_into<'f>(
     }
     if ld.main.full {
         return Err(LoadError::Decline("more expressions than the file's count".into()));
+    }
+    // a level list is named by its offset under the two bits of `LL_SIDE`:
+    // past 2^30 words two lists would share a name
+    if ld.side.lvls.len() > LL_WORDS {
+        return Err(LoadError::Decline(format!("level lists of {} words (the limit is {LL_WORDS})", ld.side.lvls.len())));
     }
     // levels: intern with canonical param names
     let mut lvl: Vec<(u8, u32, u32)> = vec![(0, 0, 0)];
