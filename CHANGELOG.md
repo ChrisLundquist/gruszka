@@ -1,9 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.4.3
 
+- **Faster checking of open terms.** The checked type of an application is
+  kept under its value, so an equal application met again, through another
+  term, is not checked again. Mathlib takes 4.5% fewer cycles at 8 workers,
+  the ERH and GRH proofs 7%; CFSG is about the same.
+- A file whose level lists pass 2^30 words (4 GB) is declined. Past that two
+  lists had one name, and constants at different levels could be taken for
+  equal. Found by reading the code; no known export comes near the limit.
 - `gruszka --version` (or `-V`) prints the version. Asked for by Markus
   Pattung ([@shaivsaga](https://github.com/shaivsaga)).
+
+All of CFSG was checked again before this release, and is accepted.
 
 ## 0.4.2
 
