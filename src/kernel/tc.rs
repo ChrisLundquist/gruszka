@@ -4430,50 +4430,48 @@ impl Worker {
             // the canonical-application memo probed inline (see canon_app)
             let e2 = if n.rng == 0 { EMPTY } else { env };
             let i = Self::term_slot(t, ls, self.dmm.cdm);
+            cn!(P_CDM);
             let e = self.cdm[i];
             if e[0] == t && e[2] == ls && e[3] == self.cgen
                 && (e[1] == e2 || self.same_used_entries(t, e[1], e2))
             {
                 return Ok(e[4]);
             }
-            // milestone 23: canon_app does not probe the slot again
-            return self.thunk_nv(t, env, ls, i);
+            return self.thunk_app(t, e2, ls, i);
         }
-        self.thunk_nv(t, env, ls, usize::MAX)
-    }
-    /// `cdm_slot`: the canonical-application slot `thunk` probed and missed
-    /// (usize::MAX: not probed).
-    #[inline(never)]
-    fn thunk_nv(&mut self, t: u32, env: u32, ls: u32, cdm_slot: usize) -> R<V> {
-        let nd = self.node(t);
-        match nd.kind {
-            // leaves and binders: eval is eval_node (no loop, no recursion)
-            BVAR => self.env_get(env, nd.a),
+        match k {
             SORT | CONST | NAT | STR | BYTES => self.eval_node(t, env, ls),
-            k if is_lam(k) || is_pi(k) => self.eval_node(t, env, ls),
-            _ => {
-                if self.p1_active && nd.kind == APP {
-                    if let Some(v) = self.canon_app(t, env, ls, cdm_slot)? {
-                        return Ok(v);
-                    }
-                }
-                let env = self.prune(t, env);
-                #[cfg(feature = "cnt")]
-                {
-                    let mut f = t;
-                    while self.tk(f) == APP { f = self.ta(f); }
-                    let hk = self.tk(f) as usize;
-                    let extra = if self.tk(f) == BVAR {
-                        match self.env_get(env, self.ta(f)).map(|x| self.val(x)) {
-                            Ok(Val::Thunk { .. }) => 1, Ok(Val::Clo { .. } | Val::CloI { .. }) => 2, Ok(Val::Neu { .. }) => 3, _ => 4,
-                        }
-                    } else { 0 };
-                    let i = (self.tk(t) as usize) * 64 + hk * 5 + extra;
-                    THUNK_KINDS[i.min(1023)].fetch_add(1, Ordering::Relaxed);
-                }
-                self.intern(Val::Thunk { term: t, env, ls })
-            }
+            _ if is_lam(k) || is_pi(k) => self.eval_node(t, env, ls),
+            _ => self.lazy_term(t, env, ls),
         }
+    }
+
+    /// The application slot has already been probed, and a closed term
+    /// has the empty environment. Keep the recursive call out of line.
+    #[inline(never)]
+    fn thunk_app(&mut self, t: u32, env: u32, ls: u32, slot: usize) -> R<V> {
+        match self.canon_app(t, env, ls, slot)? {
+            Some(v) => Ok(v),
+            None => self.lazy_term(t, env, ls),
+        }
+    }
+
+    fn lazy_term(&mut self, t: u32, env: u32, ls: u32) -> R<V> {
+        let env = self.prune(t, env);
+        #[cfg(feature = "cnt")]
+        {
+            let mut f = t;
+            while self.tk(f) == APP { f = self.ta(f); }
+            let hk = self.tk(f) as usize;
+            let extra = if self.tk(f) == BVAR {
+                match self.env_get(env, self.ta(f)).map(|x| self.val(x)) {
+                    Ok(Val::Thunk { .. }) => 1, Ok(Val::Clo { .. } | Val::CloI { .. }) => 2, Ok(Val::Neu { .. }) => 3, _ => 4,
+                }
+            } else { 0 };
+            let i = (self.tk(t) as usize) * 64 + hk * 5 + extra;
+            THUNK_KINDS[i.min(1023)].fetch_add(1, Ordering::Relaxed);
+        }
+        self.intern(Val::Thunk { term: t, env, ls })
     }
 
     /// Milestone 11: an application whose head is a visible constant or a
@@ -4484,8 +4482,7 @@ impl Worker {
     /// through different bodies or environments become one value, as in a
     /// call-by-value kernel. Any doubt (a constant not visible, a loose
     /// variable, a head that is not neutral) leaves the lazy thunk.
-    fn canon_app(&mut self, t: u32, env: u32, ls: u32, cdm_slot: usize) -> R<Option<V>> {
-        let env = if self.trng(t) == 0 { EMPTY } else { env };
+    fn canon_app(&mut self, t: u32, env: u32, ls: u32, slot: usize) -> R<Option<V>> {
         #[cfg(feature = "cnt")]
         {
             THUNK_KINDS[1000].fetch_add(1, Ordering::Relaxed);
@@ -4493,22 +4490,6 @@ impl Worker {
             if env == EMPTY && ls == 0 { THUNK_KINDS[1002].fetch_add(1, Ordering::Relaxed); }
             if t >= self.mlen { THUNK_KINDS[1003].fetch_add(1, Ordering::Relaxed); }
         }
-        let slot = if cdm_slot != usize::MAX {
-            // probed by `thunk` with this key (prune bit 4 off there), a miss
-            cdm_slot
-        } else {
-            let i = Self::term_slot(t, ls, self.dmm.cdm);
-            cn!(P_CDM);
-            let e = self.cdm[i];
-            if e[0] == t && e[2] == ls && e[3] == self.cgen
-                && (e[1] == env || self.same_used_entries(t, e[1], env))
-            {
-                #[cfg(feature = "cnt")]
-                THUNK_KINDS[1004].fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(e[4]));
-            }
-            i
-        };
         // milestone 45: each argument is made canonical inside this call,
         // one Rust frame chain per level and no tick: CFSG's RG.chars (a
         // 913 K-element list literal) overflowed a 64 MiB stack here (an
