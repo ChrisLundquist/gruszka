@@ -70,10 +70,9 @@ pub struct Slot(usize, u32);
 
 impl Spines {
     /// Milestone 15: the header word of spine `s`, read without a bounds
-    /// check. Invariant (S): a spine id other than EMPTY was returned by
-    /// `make` in the current session (`d` only grows until `clear`, which
-    /// happens at a session boundary with the value arena), and `make`
-    /// writes the header and all `n` elims, so `s + 1 + n <= d.len()`.
+    /// check. Invariant (S): a live spine id other than EMPTY came from
+    /// `make` or `make_pair` in this session and survived any rollback.
+    /// Both write a header and all `n` elims, so `s + 1 + n <= d.len()`.
     /// Debug builds assert it.
     #[inline(always)]
     fn head_word(&self, s: u32) -> u32 {
@@ -309,6 +308,16 @@ impl Spines {
         }
     }
 
+    /// Two value ids, already read by the binary application lookup.
+    #[inline(always)]
+    pub fn make_pair(&mut self, x: V, y: V) -> u32 {
+        debug_assert_eq!((x | y) & PROJ_BIT, 0);
+        let id = self.d.len();
+        assert!(id + 3 < EMPTY as usize, "spine arena limit");
+        self.d.extend_from_slice(&[2, x, y]);
+        id as u32
+    }
+
     /// A new spine: `base` followed by `extra`.
     pub fn make(&mut self, base: u32, extra: &[u32]) -> u32 {
         let bl = self.len(base);
@@ -424,6 +433,25 @@ impl Spines {
 mod tests {
     use super::*;
     use super::super::{Memo, Rec};
+
+    #[test]
+    fn pair_layout_matches_each_split_and_survives_reuse() {
+        let mut sp = Spines::new(4096);
+        sp.poison();
+        for args in [[1, 2], [2, 1], [7, 7], [0, (1 << 28) - 1]] {
+            let mark = sp.words();
+            let p = sp.make_pair(args[0], args[1]);
+            assert_eq!(sp.words(), mark + 3);
+            assert_eq!(sp.args(p), args);
+            for split in 0..=2 {
+                let prefix = if split == 0 { EMPTY } else { sp.make(EMPTY, &args[..split]) };
+                let q = sp.make(prefix, &args[split..]);
+                assert_eq!(sp.head_word(p), sp.head_word(q));
+                assert_eq!(sp.args(p), sp.args(q));
+            }
+            sp.truncate(mark);
+        }
+    }
 
     #[test]
     fn growth_skips_dirty_slots_then_clears_and_reuses() {

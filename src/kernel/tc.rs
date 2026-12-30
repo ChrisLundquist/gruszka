@@ -3647,7 +3647,7 @@ impl Worker {
                 if next >= self.vals.cap() {
                     return decline(VALS_FULL);
                 }
-                let spine = self.sp.make(base, extra);
+                let spine = self.sp.make_pair(x, y);
                 return self.mk(Val::Neu { head, spine });
             }
             // Rollback truncates values or replaces dead ones with
