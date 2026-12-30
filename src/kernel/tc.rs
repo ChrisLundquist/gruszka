@@ -1828,7 +1828,7 @@ impl Worker {
             eslots: Slab::new(slab_cap(SLOTS_CAP)),
             ftab: frames::FrameTab::default(),
             pdm: vec![[0; 5]; (dm_bits(0) + 1) << DM_MAX],
-            pbuf: Vec::new(),
+            pbuf: vec![HOLE; 63],
             fv_ty: Vec::new(),
             argstack: Vec::new(),
             fv_busy: Vec::new(),
@@ -3577,21 +3577,22 @@ impl Worker {
     #[inline(never)]
     fn prune_build(&mut self, s: u32, l: u32, r: u32, u: u64) -> u32 {
         cn!(1016);
-        let mut c = std::mem::take(&mut self.pbuf);
-        c.clear();
-        // oldest first: entry r-1 down to entry 0
+        // The low bit names the newest entry. Build the frame in the
+        // same order as the original run, with holes in unread slots.
         let top = (s + l) as usize;
-        for j in (0..r).rev() {
-            c.push(if u & (1u64 << j) != 0 { self.eslots[top - 1 - j as usize] } else { HOLE });
+        let src = &self.eslots[top - r as usize..top];
+        let c = &mut self.pbuf[..r as usize];
+        for (j, (dst, &x)) in c.iter_mut().zip(src).rev().enumerate() {
+            *dst = if u & (1u64 << j) != 0 { x } else { HOLE };
         }
-        let h = frames::fhash(&c);
+        let h = frames::fhash(c);
         let (eloc, eslots) = (&self.eloc, &self.eslots);
         let run = |e: u32| {
             let (s, l, _) = eloc[e as usize];
             &eslots[s as usize..(s + l) as usize]
         };
         cn!(P_FTAB);
-        let out = match self.ftab.find(h, &c, run) {
+        match self.ftab.find(h, c, run) {
             Ok(e) => {
                 cn!(1017);
                 e
@@ -3599,13 +3600,11 @@ impl Worker {
             Err(slot) => {
                 let e = self.eloc.len() as u32;
                 self.eloc.push((self.eslots.len() as u32, r, u));
-                self.eslots.extend_from_slice(&c);
+                self.eslots.extend_from_slice(c);
                 self.ft_insert(h, slot, e);
                 e
             }
-        };
-        self.pbuf = c;
-        out
+        }
     }
     #[inline(always)]
     pub fn env_get(&self, env: u32, i: u32) -> R<V> {
