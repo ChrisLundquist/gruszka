@@ -1919,7 +1919,7 @@ fn binary_neutrals_find_both_argument_orders_and_forget_cut_slots() {
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 14 workers), even when
+    // worker its own pair of block arenas (room for 20 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<&'static Env<'static>> = std::sync::OnceLock::new();
     static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -1930,7 +1930,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 14).unwrap();
+        region().layout(env.main.len(), 20).unwrap();
         let env = &*Box::leak(Box::new(env));
         validate_nat_ops(env, shared(env), &FIRST_FAIL, 64 << 20, 48 << 20, None);
         env
@@ -2018,6 +2018,52 @@ fn shared_applications_in_one_slot_are_made_once() {
     assert!(matches!(w.val(v), Val::Neu { .. }));
     assert!(w.canon_own.len() <= 6 * 64);
     assert_eq!(w.thunk(t, env, 0).unwrap(), v);
+}
+
+#[test]
+fn application_thunks_respect_the_current_binding() {
+    let mut w = rollback_worker();
+    let z = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
+    let app = w.blk.base + w.blk.len() as u32;
+    w.blk.push(APP, z, z, 0, 1, 1);
+    let ty = w.intern(Val::Sort(ZERO)).unwrap();
+    let x = w.open_var(ty).unwrap();
+    let y = w.open_var(ty).unwrap();
+    let ex = w.push_env(x, EMPTY);
+    let ey = w.push_env(y, EMPTY);
+    let i = Worker::term_slot(app, 0, w.dmm.cdm);
+    // Outside ordinary declarations the canonical path is disabled.
+    assert!(!w.p1_active);
+    let lazy = w.thunk(app, ex, 0).unwrap();
+    assert!(matches!(w.val(lazy), Val::Thunk { term, .. } if term == app));
+    w.p1_active = true;
+    let vx = w.thunk(app, ex, 0).unwrap();
+    let vy = w.thunk(app, ey, 0).unwrap();
+    assert_ne!(vx, vy);
+    for (v, a) in [(vx, x), (vy, y)] {
+        let Val::Neu { spine, .. } = w.val(v) else { panic!("expected neutral application") };
+        assert_eq!(w.sp.args(spine), &[a]);
+    }
+    assert_eq!(w.cdm[i], [app, ey, 0, w.cgen, vy]);
+
+    // With no neutral head the same term must remain a delayed value.
+    let e = w.push_env(ty, EMPTY);
+    let lazy = w.thunk(app, e, 0).unwrap();
+    assert!(matches!(w.val(lazy), Val::Thunk { term, env, ls: 0 } if term == app && env == e));
+    assert_eq!(w.cdm[i], [app, ey, 0, w.cgen, vy]);
+
+    // A closed application with a non-neutral head takes the lazy
+    // fallback too, with no reference to either caller's environment.
+    let sort = w.blk.base + w.blk.len() as u32;
+    w.blk.push(SORT, ZERO, 0, 0, 0, 0);
+    let closed = sort + 1;
+    w.blk.push(APP, sort, sort, 0, 0, 0);
+    let delayed = w.thunk(closed, ex, 0).unwrap();
+    assert!(matches!(w.val(delayed), Val::Thunk { term, env: EMPTY, ls: 0 } if term == closed));
+    assert_eq!(w.thunk(closed, ey, 0).unwrap(), delayed);
+
+    w.close_var(y, 1);
+    w.close_var(x, 0);
 }
 
 #[test]
