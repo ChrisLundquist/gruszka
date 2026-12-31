@@ -429,6 +429,7 @@ The CFSG, MIT RH and FLT Susz files are in the
 cargo build --release
 scripts/gates_all.sh     # small tests, adversarial vectors, --only, poisoned corpora, parity
 tests/only.sh            # --only alone (packs with susz 0.7: SUSZ=path)
+scripts/leanfuzz/run.sh  # random declarations against Lean's own kernel (needs Lean 4.38)
 scripts/build-pgo.sh init.susz   # the PGO build: trained on Init at 1 worker
 ```
 

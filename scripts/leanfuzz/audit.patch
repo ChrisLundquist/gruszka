@@ -1,0 +1,30 @@
+diff --git a/src/kernel/induct.rs b/src/kernel/induct.rs
+index c12670c..23df24c 100644
+--- a/src/kernel/induct.rs
++++ b/src/kernel/induct.rs
+@@ -1669,7 +1669,9 @@ impl Worker {
+             let CKind::Induct { nparams, nindices, all, ctors: cs, nnested, unsafe_: u2, .. } = &c.kind else {
+                 unreachable!()
+             };
+-            nnested_claim.push(*nnested);
++            if *nnested != u32::MAX { // scripts/leanfuzz: no claim
++                nnested_claim.push(*nnested);
++            }
+             if *nparams != np || *u2 != unsafe_ || !same_lp(c) {
+                 return reject("types of a mutual block disagree on parameters, universes or safety");
+             }
+diff --git a/src/kernel/mod.rs b/src/kernel/mod.rs
+index 137e511..cecdaaa 100644
+--- a/src/kernel/mod.rs
++++ b/src/kernel/mod.rs
+@@ -1407,6 +1407,10 @@ pub fn run() {
+                                     (ST_DECLINE, Some(format!("internal error: {m}")))
+                                 }
+                             };
++                            // scripts/leanfuzz: a verdict per declaration, and none ends the run
++                            let what = match st { ST_OK => "ok", ST_REJECT => "rejected", ST_DECLINE => "declined", _ => "not checked" };
++                            println!("AUD\t{}\t{what}\t{}", env.name_str(env.consts.name(env.decl_rows[d].0)), msg.unwrap_or_default().replace(['\n', '\t'], " "));
++                            let (st, msg) = (ST_OK, None::<String>);
+                             if st == ST_REJECT || st == ST_DECLINE {
+                                 let before = first_fail.fetch_min(d32, Ordering::Relaxed);
+                                 let msg = msg.unwrap();

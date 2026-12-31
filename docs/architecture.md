@@ -1497,7 +1497,8 @@ full check rejects.
   gate, poisoned corpora and Pestka parity in both orders), test runner, perf
   runner, measurement under the shared lock (`measure.sh`, `withlock.sh`),
   the PGO build (`build-pgo.sh`), adversarial vectors, ndjson pretty
-  printer; `tests/only.sh`: subset checks.
+  printer, random declarations against Lean's own kernel (`leanfuzz/`);
+  `tests/only.sh`: subset checks.
 
 ## Why Gruszka
 
