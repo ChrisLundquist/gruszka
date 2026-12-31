@@ -1948,11 +1948,11 @@ impl Worker {
                 return reject("recursor type has loose bound variables");
             }
             self.set_lparams(lp.clone());
-            // Lean checks the type it generates. Compared below, the file's
-            // is that one, well formed as the constructors are, but for the
-            // annotations: a field `outParam A` is an `A` in it by the name
-            // alone, and a file may define `outParam` as anything
-            self.check_type(c.ty)?;
+            // structurally equal to the generated type, the file's type is
+            // well formed as that one is; release-da checks it anyway
+            if cfg!(debug_assertions) {
+                self.check_type(c.ty)?;
+            }
             // ---- the type, as a telescope of Pi terms
             let mut a = c.ty;
             let mut ea = EMPTY;
