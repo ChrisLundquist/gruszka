@@ -1862,6 +1862,29 @@ fn used_entry_ids_do_not_wrap() {
 }
 
 #[test]
+fn pruning_overwrites_the_previous_frame() {
+    let mut w = rollback_worker();
+    let mut env = EMPTY;
+    for _ in 0..65 {
+        let x = w.mk(Val::Sort(ZERO)).unwrap();
+        env = w.push_env(x, env);
+    }
+    let (s, l) = w.eloc_of(env);
+    let dense = (1u64 << 63) - 1;
+    for mask in [dense, 0b101, 1 << 62, 1, (1 << 62) | 1, 0b101, dense] {
+        let n = 64 - mask.leading_zeros();
+        let cut = w.prune_build(s, l, n, mask);
+        let (start, len, used) = w.eloc[cut as usize];
+        assert_eq!((len, used), (n, mask));
+        for j in 0..n {
+            let expected = if mask & (1 << j) != 0 { w.env_get(env, j).unwrap() } else { HOLE };
+            assert_eq!(w.eslots[(start + n - 1 - j) as usize], expected);
+        }
+        assert_eq!(w.prune_build(s, l, n, mask), cut);
+    }
+}
+
+#[test]
 fn binary_neutrals_find_both_argument_orders_and_forget_cut_slots() {
     let mut w = rollback_worker();
     let head = Head::Const(0, LL_EMPTY);
@@ -1919,7 +1942,7 @@ fn binary_neutrals_find_both_argument_orders_and_forget_cut_slots() {
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 14 workers), even when
+    // worker its own pair of block arenas (room for 20 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<&'static Env<'static>> = std::sync::OnceLock::new();
     static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -1930,7 +1953,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 14).unwrap();
+        region().layout(env.main.len(), 20).unwrap();
         let env = &*Box::leak(Box::new(env));
         validate_nat_ops(env, shared(env), &FIRST_FAIL, 64 << 20, 48 << 20, None);
         env
