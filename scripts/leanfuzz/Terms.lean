@@ -270,7 +270,7 @@ where ty' (a : Expr) (left : IO.Ref Nat) : G Expr := do
 structure ExSt where
   names : Std.HashMap Name Nat
   nn : Nat
-  lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0), (.succ .zero, 1)]
+  lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0)]
   nl : Nat
   exprs : Std.HashMap Expr Nat := {}
   ne : Nat
@@ -311,7 +311,8 @@ def loadPrefix (f : String) : IO (Array String × ExSt) := do
   let ls := (← IO.FS.lines f).filter (· != "")
   let mut names : Std.HashMap Nat Name := {}
   names := names.insert 0 .anonymous
-  let mut nl := 0; let mut ne := 0; let mut nn := 0
+  let mut nl := 1; let mut ne := 0; let mut nn := 0
+  let mut lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0)]
   for l in ls do
     let .ok j := Json.parse l | throw (IO.userError l)
     if let .ok i := j.getObjValAs? Nat "in" then
@@ -324,9 +325,11 @@ def loadPrefix (f : String) : IO (Array String × ExSt) := do
         let .ok p := s.getObjValAs? Nat "pre" | throw (IO.userError l)
         let .ok t := s.getObjValAs? Nat "i" | throw (IO.userError l)
         names := names.insert i (.num names[p]! t)
-    if let .ok i := j.getObjValAs? Nat "il" then nl := max nl (i+1)
+    if let .ok i := j.getObjValAs? Nat "il" then
+      nl := max nl (i+1)
+      if let .ok 0 := j.getObjValAs? Nat "succ" then lvls := lvls.insert (.succ .zero) i
     if let .ok i := j.getObjValAs? Nat "ie" then ne := max ne (i+1)
-  return (ls, { names := names.fold (fun m i n => m.insert n i) {}, nn, nl := max nl 2, ne })
+  return (ls, { names := names.fold (fun m i n => m.insert n i) {}, nn, nl, lvls, ne })
 
 structure Item where
   ty : Expr
@@ -402,7 +405,7 @@ def run (seed secs : Nat) (dir : String) : MetaM Unit := do
   while (← IO.monoMsNow) - t0 < secs*1000 do
     let mut goods : Array Item := #[]; let mut bads : Array Item := #[]
     for i in [0:120] do
-      let (r, g') ← (try (withCurrHeartbeats <| mkItem (1 + i % 4)) catch _ => pure none).run g
+      let (r, g') ← (tryCatchRuntimeEx (withCurrHeartbeats <| mkItem (1 + i % 4)) fun _ => pure none).run g
       g := g'
       if let some it := r then if it.ok then goods := goods.push it else bads := bads.push it
     let its := (← (do -- interleaved: each false one after some true ones

@@ -1,4 +1,5 @@
 noncomputable section
+set_option linter.unusedVariables false
 namespace FZ
 inductive B : Type | t | f
 structure U : Type
@@ -38,6 +39,21 @@ inductive CR (F : Type → Nat → Type) (α : Type) : Type | mk (n : Nat) (f : 
 inductive CS (F : Nat → Type) : Type | mk (n : Nat) (f : F n) (g : F 0) : CS F
 inductive CT (F : Type → Type) (α : Type) : Type | mk (a : List (F α)) : CT F α
 inductive CU (H : (Type → Type) → Type → Type) (F : Type → Type) (α : Type) : Type | mk (a : H F α) : CU H F α
+-- the occurrence is in something a reduction throws away
+inductive DA (F : Type → Type) (α : Type) : Type | mk (a : F (let x := F α; Nat)) : DA F α
+inductive DB (F : Type → Type) (α : Type) : Type | mk (a : F ((fun _ : Type => Nat) (F α))) : DB F α
+inductive DC (F : Type → Type) (α : Type) : Type | mk (n : B) (a : B.rec (motive := fun _ => Type) Nat U (let x := F α; n)) : DC F α
+inductive DD (F : Type → Type) (α : Type) : Type | mk (a : B.rec (motive := fun _ => Type → Type) (fun x => x) (fun x => x) B.t (let x := F α; Nat)) : DD F α
+inductive DE (F : Type → Type) (α : Type) : Type | mk (a : B.rec (motive := fun _ => Type → Type) (fun x => x) (fun x => x) B.t (let x := F α; F x)) : DE F α
+inductive DF (F : Type → Type) (α : Type) : Type | mk (a : B.rec (motive := fun _ => Type → Type) (fun x => x → Nat) (fun x => Nat → x) B.t (let x := F α; Nat)) : DF F α
+inductive DG (F : Type → Type) (α : Type) : Type | mk (a : B.rec (motive := fun _ => Type → Type) (fun x => x → Nat) (fun x => Nat → x) B.f (let x := F α; x)) : DG F α
+inductive DH (F : Type → Type) (α : Type) : Type | mk (a : (let x := F α; Nat) → F α) : DH F α
+inductive DI (F : Type → Type) (α : Type) : Type | mk (a : F (let x := F α; α)) (b : F α) : DI F α
+inductive DJ (F : Type → Type) (α : Type) : Type | mk (n : Nat) (a : Vec (F α) (let x := F α; n)) : DJ F α
+-- or under a lambda, in what a recursor waits for
+def tyB (g : Type → B) : B := g Nat
+def cB (_ : Type) (b : B) : B := b
+inductive DK (F : Type → Type) (α : Type) : Type | mk (a : B.rec (motive := fun _ => Type) Nat U (tyB (fun _ => cB (F α) B.t))) : DK F α
 axiom a0 : Nat
 axiom a1 : Nat
 axiom fN : Nat → Nat

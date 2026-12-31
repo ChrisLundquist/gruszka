@@ -42,6 +42,8 @@ leanexport FzBase -- $(grep -oE '^(inductive|structure|axiom|theorem|def) [^ :]+
 diffs=0
 # a generator that made nothing is a failure, not a pass
 made() { [ -s "$1" ] || { echo "DIFF $1 was not made: the generator failed"; diffs=1; return 1; }; }
+# last line of a generator's output; `seed ...` is the one of a finished run
+say() { local l; l=$(tail -1); echo "$1: $l"; case "$l" in seed*) ;; *) echo "DIFF $1: the generator stopped early"; return 1;; esac; }
 rm -f s"${SEED}"_b*.ndjson bad.* [IS]"${SEED}"u.ndjson
 # verdicts FILE: t.* must be ok, f.* rejected, anything else (the types) ok
 verdicts() {
@@ -53,7 +55,7 @@ verdicts() {
     if [ -n "$r" ]; then printf '%s\n' "$r" | head -20; diffs=1; keep=1; fi
   done
 }
-echo "terms: $(lean --run Terms.lean "$SEED" "$SECS" . 2>&1 | tail -1)"
+lean --run Terms.lean "$SEED" "$SECS" . 2>&1 | say terms || diffs=1
 made "s${SEED}_b0.ndjson"
 for f in s"${SEED}"_b*.ndjson; do
   [ -f "$f" ] || continue
@@ -61,7 +63,7 @@ for f in s"${SEED}"_b*.ndjson; do
 done
 # types Lean calls invalid must be the ones Gruszka does; the file has no
 # recursors, so a valid type is one that gets as far as them
-echo "types: $(lean --run Ind.lean "$SEED" $((SECS * 60)) bad 2>&1 | tail -1)"
+lean --run Ind.lean "$SEED" $((SECS * 60)) bad 2>&1 | say types || diffs=1
 made bad.ndjson && made bad.errs && cut -f1 bad.errs | sort > lean.txt
 for o in ns file; do
   SK_ORDER=$o AUDIT=1 AUDIT_FACTS=1 "$BIN" bad.ndjson 1 2>/dev/null | awk -F'\t' '$1 == "AUD" && $2 ~ /^X[0-9]/' > got.txt
@@ -75,7 +77,7 @@ for m in I S; do
   m=$m$SEED
   lean --run Ind.lean "$SEED" $((SECS * 12)) "$m" >/dev/null 2>&1
   leanexport "$m" -- $(cat "$m.names") Nat.add Eq.refl > "$m.ndjson"
-  echo "uses: $(lean --run Use.lean "$SEED" "$m" 2>&1 | tail -1)"
+  lean --run Use.lean "$SEED" "$m" 2>&1 | say uses || diffs=1
   made "${m}u.ndjson" && verdicts "${m}u.ndjson"
 done
 echo "LEANFUZZDONE seed $SEED differences=$diffs"

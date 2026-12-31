@@ -24,6 +24,8 @@ partial def recTy (self : G Expr) (d : Nat) : G Expr := do
     | 6 => return .app (c `FZ.HB) (c (if ← chance 1 2 then `List else `Option) [.zero])
     | 7 => return .app (c `FZ.CC) (c `List [.zero])
     | _ => return c (if ← chance 1 2 then `FZ.Idn else `FZ.Rose)
+  if ← chance 1 3 then
+    return mkApp2 (c (← pick #[`FZ.DA, `FZ.DB, `FZ.DC, `FZ.DD, `FZ.DE, `FZ.DF, `FZ.DG, `FZ.DH, `FZ.DI, `FZ.DJ, `FZ.DK])) (← fam) (← inner)
   if ← chance 1 2 then
     match ← rnd 15 with
     | 0 => return mkApp3 (c `FZ.C2) (c `Prod [.zero, .zero]) (← inner) (← inner)
@@ -141,7 +143,7 @@ partial def mkInd (nm : Name) : G Declaration := do
 structure ExSt where
   names : Std.HashMap Name Nat
   nn : Nat
-  lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0), (.succ .zero, 1)]
+  lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0)]
   nl : Nat
   exprs : Std.HashMap Expr Nat := {}
   ne : Nat
@@ -182,7 +184,8 @@ def loadPrefix (f : String) : IO (Array String × ExSt) := do
   let ls := (← IO.FS.lines f).filter (· != "")
   let mut names : Std.HashMap Nat Name := {}
   names := names.insert 0 .anonymous
-  let mut nl := 0; let mut ne := 0; let mut nn := 0
+  let mut nl := 1; let mut ne := 0; let mut nn := 0
+  let mut lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0)]
   for l in ls do
     let .ok j := Json.parse l | throw (IO.userError l)
     if let .ok i := j.getObjValAs? Nat "in" then
@@ -195,9 +198,11 @@ def loadPrefix (f : String) : IO (Array String × ExSt) := do
         let .ok p := s.getObjValAs? Nat "pre" | throw (IO.userError l)
         let .ok t := s.getObjValAs? Nat "i" | throw (IO.userError l)
         names := names.insert i (.num names[p]! t)
-    if let .ok i := j.getObjValAs? Nat "il" then nl := max nl (i+1)
+    if let .ok i := j.getObjValAs? Nat "il" then
+      nl := max nl (i+1)
+      if let .ok 0 := j.getObjValAs? Nat "succ" then lvls := lvls.insert (.succ .zero) i
     if let .ok i := j.getObjValAs? Nat "ie" then ne := max ne (i+1)
-  return (ls, { names := names.fold (fun m i n => m.insert n i) {}, nn, nl := max nl 2, ne })
+  return (ls, { names := names.fold (fun m i n => m.insert n i) {}, nn, nl, lvls, ne })
 
 
 partial def piCount : Expr → Nat | .forallE _ _ b _ => piCount b + 1 | _ => 0

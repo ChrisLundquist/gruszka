@@ -3,7 +3,7 @@ open Lean Meta
 structure ExSt where
   names : Std.HashMap Name Nat
   nn : Nat
-  lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0), (.succ .zero, 1)]
+  lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0)]
   nl : Nat
   exprs : Std.HashMap Expr Nat := {}
   ne : Nat
@@ -44,7 +44,8 @@ def loadPrefix (f : String) : IO (Array String × ExSt) := do
   let ls := (← IO.FS.lines f).filter (· != "")
   let mut names : Std.HashMap Nat Name := {}
   names := names.insert 0 .anonymous
-  let mut nl := 0; let mut ne := 0; let mut nn := 0
+  let mut nl := 1; let mut ne := 0; let mut nn := 0
+  let mut lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0)]
   for l in ls do
     let .ok j := Json.parse l | throw (IO.userError l)
     if let .ok i := j.getObjValAs? Nat "in" then
@@ -57,9 +58,11 @@ def loadPrefix (f : String) : IO (Array String × ExSt) := do
         let .ok p := s.getObjValAs? Nat "pre" | throw (IO.userError l)
         let .ok t := s.getObjValAs? Nat "i" | throw (IO.userError l)
         names := names.insert i (.num names[p]! t)
-    if let .ok i := j.getObjValAs? Nat "il" then nl := max nl (i+1)
+    if let .ok i := j.getObjValAs? Nat "il" then
+      nl := max nl (i+1)
+      if let .ok 0 := j.getObjValAs? Nat "succ" then lvls := lvls.insert (.succ .zero) i
     if let .ok i := j.getObjValAs? Nat "ie" then ne := max ne (i+1)
-  return (ls, { names := names.fold (fun m i n => m.insert n i) {}, nn, nl := max nl 2, ne })
+  return (ls, { names := names.fold (fun m i n => m.insert n i) {}, nn, nl, lvls, ne })
 
 
 abbrev St := Array (Expr × Expr)
@@ -165,7 +168,7 @@ def run (seed : Nat) (names : Array Name) (f out : String) : MetaM Unit := do
   let (pre, st0) ← loadPrefix f
   let r ← IO.mkRef #[]
   for (n, k) in names.zipIdx do
-    try withCurrHeartbeats (stmts r n (seed + k)) catch e => IO.println s!"skip {n}: {← e.toMessageData.toString}"
+    tryCatchRuntimeEx (withCurrHeartbeats (stmts r n (seed + k))) fun e => do IO.println s!"skip {n}: {← e.toMessageData.toString}"
   let mut st := st0; let mut nT := 0; let mut nF := 0; let mut k := 0
   let env := (← getEnv).toKernelEnv
   let mut seen : Std.HashSet (Expr × Expr) := {}
