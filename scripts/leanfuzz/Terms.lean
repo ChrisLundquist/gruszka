@@ -1,21 +1,13 @@
-import Lean
-import FzBase
+/- Statements `a = b` by `Eq.refl`, true and false, over FzBase.lean.
+  Terms.lean SEED SECS    files s0.ndjson, s1.ndjson, ... for SECS seconds;
+                          t.* are true in Lean, f.* false -/
+import FzCommon
 open Lean Meta
 
-abbrev G := StateRefT StdGen MetaM
-def rnd (n : Nat) : G Nat := do let (k, g) := stdNext (← get); set g; return (k / 7) % (max n 1)
-def pick [Inhabited α] (xs : Array α) : G α := do return xs[← rnd xs.size]!
-def chance (n d : Nat) : G Bool := do return (← rnd d) < n
-
-def c (n : Name) : Expr := .const n []
-def N := c `Nat
 def B := c `FZ.B
 def U := c `FZ.U
 def W := c `FZ.W
-def l1 : Level := .succ .zero
 def P (a b : Expr) := mkApp2 (c `FZ.P) a b
-def arr (a b : Expr) := Expr.forallE `x a b .default
-def lit (n : Nat) : Expr := .lit (.natVal n)
 def tyPool : Array Expr := #[N, N, N, B, U, W, arr N N, arr N N, P N N, P N B, arr B N, arr (arr N N) N, arr N (arr N N), c `FZ.p, P (arr N N) U, arr U N, arr (P N N) N]
 def rndTy : G Expr := pick tyPool
 
@@ -267,70 +259,6 @@ where ty' (a : Expr) (left : IO.Ref Nat) : G Expr := do
   if (← chance 1 3) && (← (try isTy a catch _ => pure false)) then left.modify (· - 1); return ← wrapT brk a
   wrapDoms brk a left
 
-structure ExSt where
-  names : Std.HashMap Name Nat
-  nn : Nat
-  lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0)]
-  nl : Nat
-  exprs : Std.HashMap Expr Nat := {}
-  ne : Nat
-  out : Array String := #[]
-abbrev Ex := StateM ExSt
-partial def xName (n : Name) : Ex Nat := do
-  if let some i := (← get).names[n]? then return i
-  let body ← match n with
-    | .anonymous => return 0
-    | .str p s => do let p ← xName p; pure s!"\"str\":\{\"pre\":{p},\"str\":{(Json.str s).compress}}"
-    | .num p i => do let p ← xName p; pure s!"\"num\":\{\"i\":{i},\"pre\":{p}}"
-  modifyGet fun s => (s.nn, { s with nn := s.nn+1, names := s.names.insert n s.nn, out := s.out.push s!"\{\"in\":{s.nn},{body}}" })
-partial def xLvl (l : Level) : Ex Nat := do
-  if let some i := (← get).lvls[l]? then return i
-  let body ← match l with
-    | .succ a => do pure s!"\"succ\":{← xLvl a}"
-    | _ => panic! "level"
-  modifyGet fun s => (s.nl, { s with nl := s.nl+1, lvls := s.lvls.insert l s.nl, out := s.out.push s!"\{\"il\":{s.nl},{body}}" })
-partial def xExpr (e : Expr) : Ex Nat := do
-  if let some i := (← get).exprs[e]? then return i
-  let mk (pre : String) (post : String := "") : Ex Nat := modifyGet fun s => (s.ne, { s with ne := s.ne+1, exprs := s.exprs.insert e s.ne, out := s.out.push ("{" ++ pre ++ s!"\"ie\":{s.ne}" ++ post ++ "}") })
-  match e with
-  | .bvar i => mk s!"\"bvar\":{i},"
-  | .sort l => let l ← xLvl l; mk "" s!",\"sort\":{l}"
-  | .const n us => let n ← xName n; let us ← us.mapM xLvl; mk s!"\"const\":\{\"name\":{n},\"us\":[{", ".intercalate (us.map toString)}]},"
-  | .app f a => let f ← xExpr f; let a ← xExpr a; mk s!"\"app\":\{\"arg\":{a},\"fn\":{f}},"
-  | .lam n t b _ => let n ← xName n; let t ← xExpr t; let b ← xExpr b; mk "" s!",\"lam\":\{\"binderInfo\":\"default\",\"body\":{b},\"name\":{n},\"type\":{t}}"
-  | .forallE n t b _ => let n ← xName n; let t ← xExpr t; let b ← xExpr b; mk s!"\"forallE\":\{\"binderInfo\":\"default\",\"body\":{b},\"name\":{n},\"type\":{t}},"
-  | .letE n t v b _ => let n ← xName n; let t ← xExpr t; let v ← xExpr v; let b ← xExpr b; mk "" s!",\"letE\":\{\"body\":{b},\"name\":{n},\"nondep\":false,\"type\":{t},\"value\":{v}}"
-  | .lit (.natVal n) => mk "" s!",\"natVal\":\"{n}\""
-  | .proj s i x => let s ← xName s; let x ← xExpr x; mk "" s!",\"proj\":\{\"idx\":{i},\"struct\":{x},\"typeName\":{s}}"
-  | _ => panic! s!"expr {e}"
-def xThm (n : Name) (t v : Expr) : Ex Unit := do
-  let n ← xName n; let t ← xExpr t; let v ← xExpr v
-  modify fun s => { s with out := s.out.push s!"\{\"thm\":\{\"all\":[{n}],\"levelParams\":[],\"name\":{n},\"type\":{t},\"value\":{v}}}" }
-
-def loadPrefix (f : String) : IO (Array String × ExSt) := do
-  let ls := (← IO.FS.lines f).filter (· != "")
-  let mut names : Std.HashMap Nat Name := {}
-  names := names.insert 0 .anonymous
-  let mut nl := 1; let mut ne := 0; let mut nn := 0
-  let mut lvls : Std.HashMap Level Nat := Std.HashMap.ofList [(.zero, 0)]
-  for l in ls do
-    let .ok j := Json.parse l | throw (IO.userError l)
-    if let .ok i := j.getObjValAs? Nat "in" then
-      nn := max nn (i+1)
-      if let .ok s := j.getObjVal? "str" then
-        let .ok p := s.getObjValAs? Nat "pre" | throw (IO.userError l)
-        let .ok t := s.getObjValAs? String "str" | throw (IO.userError l)
-        names := names.insert i (.str names[p]! t)
-      if let .ok s := j.getObjVal? "num" then
-        let .ok p := s.getObjValAs? Nat "pre" | throw (IO.userError l)
-        let .ok t := s.getObjValAs? Nat "i" | throw (IO.userError l)
-        names := names.insert i (.num names[p]! t)
-    if let .ok i := j.getObjValAs? Nat "il" then
-      nl := max nl (i+1)
-      if let .ok 0 := j.getObjValAs? Nat "succ" then lvls := lvls.insert (.succ .zero) i
-    if let .ok i := j.getObjValAs? Nat "ie" then ne := max ne (i+1)
-  return (ls, { names := names.fold (fun m i n => m.insert n i) {}, nn, nl, lvls, ne })
-
 structure Item where
   ty : Expr
   val : Expr
@@ -396,9 +324,8 @@ def mkItem (sz : Nat) : G (Option Item) := do
     return some { ty, val := v, ok }
   go nctx #[]
 
-def run (seed secs : Nat) (dir : String) : MetaM Unit := do
+def run (seed secs : Nat) : MetaM Unit := do
   let (pre, st0) ← loadPrefix "base.ndjson"
-  let preS := "\n".intercalate pre.toList ++ "\n"
   let t0 ← IO.monoMsNow
   let mut g := mkStdGen seed
   let mut b := 0; let mut nT := 0; let mut nF := 0
@@ -415,14 +342,14 @@ def run (seed secs : Nat) (dir : String) : MetaM Unit := do
         if k % 3 == 2 then if let y :: r := bs then out := out.push y; bs := r
       return out ++ bs.toArray : MetaM (Array Item)))
     let ((), s) := (its.zipIdx.forM fun ((it : Item), (k : Nat)) => xThm (.num (if it.ok then `t else `f) k) it.ty it.val).run st0
-    IO.FS.writeFile s!"{dir}/s{seed}_b{b}.ndjson" (preS ++ "\n".intercalate s.out.toList ++ "\n")
+    writeAfter s!"s{b}.ndjson" pre s
     nT := nT + goods.size; nF := nF + bads.size; b := b + 1
-  IO.println s!"seed {seed}: {b} batches, {nT} true, {nF} false"
+  IO.println s!"made {nT} true, {nF} false"
 
 unsafe def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot) ["."]
   enableInitializersExecution
   let env ← importModules #[{ module := `Lean }, { module := `FzBase }] {}
-  let [s, t, d] := args | throw (IO.userError "seed secs dir")
+  let [s, t] := args | throw (IO.userError "SEED SECS")
   let ctx : Core.Context := { fileName := "g", fileMap := default, maxRecDepth := 4096, maxHeartbeats := 200000 }
-  discard <| (run s.toNat! t.toNat! d).run' |>.toIO ctx { env }
+  discard <| (run s.toNat! t.toNat!).run' |>.toIO ctx { env }
