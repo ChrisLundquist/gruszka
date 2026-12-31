@@ -868,6 +868,51 @@ impl Worker {
         }
     }
 
+    /// `site_t` for a parameter `f` applied to `args`: Lean sees the
+    /// application of what the parameter stands for (`F A` with `F := List`
+    /// and `A := T` is `List T`), as `scan_nested` does. Only for a variable
+    /// of the syntax below the pushed entries: what a beta step put at the
+    /// head makes no occurrence. Returns the auxiliary type, how many of
+    /// `args` are its parameters, and the indices the variable's value holds.
+    fn site_b(&mut self, ind: &Ind, f: u32, args: &[u32], e: PEnv, ls: u32, depth: u32) -> R<Option<(usize, usize, Vec<V>)>> {
+        let i = self.ta(f);
+        if i < depth + e.ntop {
+            return Ok(None);
+        }
+        let v = self.env_get(e.base, i - depth - e.ntop)?;
+        let Some((jrow, jllr, hargs)) = self.val_app_head(v)? else { return Ok(None) };
+        let Some((jnp, _)) = self.foreign_ind(ind, jrow) else { return Ok(None) };
+        if hargs.len() + args.len() < jnp {
+            return Ok(None);
+        }
+        let nh = hargs.len().min(jnp);
+        let mut nested = false;
+        for &a in &hargs[..nh] {
+            nested = nested || self.occ_val(a, &ind.canon)?;
+        }
+        for &a in &args[..jnp - nh] {
+            nested = nested || self.occ_term(a, e.base, depth + e.ntop, &ind.canon)?;
+        }
+        if !nested {
+            return Ok(None);
+        }
+        let mut g = self.genv(e)?;
+        if depth > 0 {
+            let dummy = self.intern(Val::Sort(super::level::ZERO))?;
+            for _ in 0..depth {
+                g = self.push_env(dummy, g);
+            }
+        }
+        let mut ps = hargs[..nh].to_vec();
+        for &a in &args[..jnp - nh] {
+            ps.push(self.thunk(a, g, ls)?);
+        }
+        match self.aux_of(ind, jrow, jllr, &ps)? {
+            Some(j) => Ok(Some((j, jnp - nh, hargs[nh..].to_vec()))),
+            None => decline("nested occurrence without its auxiliary type"),
+        }
+    }
+
     /// `site_t` for a value standing for syntax: `J sp...`.
     fn site_s(&mut self, ind: &Ind, r: u32, l: u32, sp: &[V]) -> R<Option<usize>> {
         if ind.canon.contains(&self.canon_of_row(r)) {
@@ -958,7 +1003,9 @@ impl Worker {
                         if self.site_t(ind, f, &args, e, ls, depth)?.is_some() {
                             return Ok(true);
                         }
-                    } else if self.has_site(ind, Cl::T(f, e, ls), depth)? {
+                    } else if self.tk(f) == BVAR && self.site_b(ind, f, &args, e, ls, depth)?.is_some()
+                        || self.has_site(ind, Cl::T(f, e, ls), depth)?
+                    {
                         return Ok(true);
                     }
                     for a in args {
@@ -1110,6 +1157,15 @@ impl Worker {
                                 let g = self.genv(e)?;
                                 let mut idx = Vec::with_capacity(args.len() - jnp);
                                 for &a in &args[jnp..] {
+                                    idx.push(self.thunk(a, g, ls)?);
+                                }
+                                let m = self.mark_app(ind, j, &idx)?;
+                                return self.rh_apply(ind, m, pend);
+                            }
+                        } else if self.tk(f) == BVAR {
+                            if let Some((j, k, mut idx)) = self.site_b(ind, f, &args, e, ls, 0)? {
+                                let g = self.genv(e)?;
+                                for &a in &args[k..] {
                                     idx.push(self.thunk(a, g, ls)?);
                                 }
                                 let m = self.mark_app(ind, j, &idx)?;
