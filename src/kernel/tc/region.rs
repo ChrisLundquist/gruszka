@@ -1919,7 +1919,7 @@ fn binary_neutrals_find_both_argument_orders_and_forget_cut_slots() {
 #[cfg(test)]
 fn rollback_worker() -> Worker {
     // The term arena is process-wide. Load MAIN once and give each test
-    // worker its own pair of block arenas (room for 14 workers), even when
+    // worker its own pair of block arenas (room for 16 workers), even when
     // tests run concurrently.
     static ENV: std::sync::OnceLock<&'static Env<'static>> = std::sync::OnceLock::new();
     static FIRST_FAIL: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -1930,7 +1930,7 @@ fn rollback_worker() -> Worker {
         let Ok(env) = load_part(Box::leak(bytes.into_boxed_slice()), None) else {
             panic!("failed to load {path}");
         };
-        region().layout(env.main.len(), 14).unwrap();
+        region().layout(env.main.len(), 16).unwrap();
         let env = &*Box::leak(Box::new(env));
         validate_nat_ops(env, shared(env), &FIRST_FAIL, 64 << 20, 48 << 20, None);
         env
@@ -2016,37 +2016,41 @@ fn shared_applications_in_one_slot_are_made_once() {
     w.dmm.cdm = 0;
     let v = w.thunk(t, env, 0).unwrap();
     assert!(matches!(w.val(v), Val::Neu { .. }));
-    assert!(w.canon_own.len() <= 6 * 64);
+    assert!(w.canon_own.plain.len() <= 6 * 64);
+    assert!(w.canon_own.subst.is_empty());
     assert_eq!(w.thunk(t, env, 0).unwrap(), v);
 }
 
 #[test]
 fn generation_wrap_forgets_cached_applications_after_a_cut() {
-    let mut w = rollback_worker();
-    let ty = w.intern(Val::Sort(ZERO)).unwrap();
-    let x = w.fresh(ty).unwrap();
-    let env = w.push_env(x, EMPTY);
-    let z = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
-    let app = w.blk.base + w.blk.len() as u32;
-    w.blk.push(APP, z, z, 0, 1, 1);
-    w.p1_active = true;
-    w.dmm.cdm = 0;
-    w.canon_lost = 1; // one lost result fills the one-slot budget
-    let mark = w.reg_open_marks();
-    let old = w.thunk(app, env, 0).unwrap();
-    assert_eq!(w.canon_kept(app, env, 0), Some(old));
+    // with and without a level substitution: `canon_own` keeps them apart
+    for ls in [0, 1] {
+        let mut w = rollback_worker();
+        let ty = w.intern(Val::Sort(ZERO)).unwrap();
+        let x = w.fresh(ty).unwrap();
+        let env = w.push_env(x, EMPTY);
+        let z = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
+        let app = w.blk.base + w.blk.len() as u32;
+        w.blk.push(APP, z, z, 0, 1, 1);
+        w.p1_active = true;
+        w.dmm.cdm = 0;
+        w.canon_lost = 1; // one lost result fills the one-slot budget
+        let mark = w.reg_open_marks();
+        let old = w.thunk(app, env, ls).unwrap();
+        assert_eq!(w.canon_kept(app, env, ls), Some(old));
 
-    // Simulate intervening cuts without a lookup in the fallback table.
-    let generation = w.cgen;
-    w.gen_top = u32::MAX;
-    w.cgen = u32::MAX;
-    w.reg_cut(&mark, vec![], x).unwrap();
-    assert_eq!(w.cgen, generation);
-    let reused = w.mk(Val::Sort(ZERO)).unwrap();
-    assert_eq!(reused, old);
-    let new = w.thunk(app, env, 0).unwrap();
-    assert_ne!(new, reused);
-    assert!(matches!(w.val(new), Val::Neu { .. }));
+        // Simulate intervening cuts without a lookup in the fallback table.
+        let generation = w.cgen;
+        w.gen_top = u32::MAX;
+        w.cgen = u32::MAX;
+        w.reg_cut(&mark, vec![], x).unwrap();
+        assert_eq!(w.cgen, generation);
+        let reused = w.mk(Val::Sort(ZERO)).unwrap();
+        assert_eq!(reused, old);
+        let new = w.thunk(app, env, ls).unwrap();
+        assert_ne!(new, reused);
+        assert!(matches!(w.val(new), Val::Neu { .. }));
+    }
 }
 
 /// `Nat.succ #0`, a block term.

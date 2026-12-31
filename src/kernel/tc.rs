@@ -1138,6 +1138,56 @@ pub(crate) enum Att {
 pub const ATT_KINDS: usize = 13;
 pub const ATT_NAMES: [&str; ATT_KINDS] = ["r0", "r", "k", "m", "kpair", "meet", "n", "refute", "args", "derive", "mstep", "rargs", "runf"];
 
+/// Every canonical application of a declaration, by (term, environment,
+/// levels). Most have no level substitution (`ls` 0), and those are kept
+/// without it: 12 bytes an entry, not 16.
+#[derive(Default)]
+struct CanonKept {
+    plain: FxHashMap<(u32, u32), V>,
+    subst: FxHashMap<(u32, u32, u32), V>,
+}
+
+impl CanonKept {
+    fn get(&self, t: u32, env: u32, ls: u32) -> Option<V> {
+        if ls == 0 { self.plain.get(&(t, env)) } else { self.subst.get(&(t, env, ls)) }.copied()
+    }
+
+    fn insert(&mut self, t: u32, env: u32, ls: u32, v: V) {
+        if ls == 0 {
+            self.plain.insert((t, env), v);
+        } else {
+            self.subst.insert((t, env, ls), v);
+        }
+    }
+
+    fn clear(&mut self) {
+        clear_map!(self.plain);
+        clear_map!(self.subst);
+    }
+}
+
+#[test]
+fn kept_applications_differ_in_every_part_of_the_key() {
+    let mut kept = CanonKept::default();
+    let ids = [0, 1, 1 << 16, EMPTY];
+    let mut keys = vec![];
+    for t in ids {
+        for e in ids {
+            keys.extend(ids.map(|ls| (t, e, ls)));
+        }
+    }
+    for round in 0..2 {
+        for (i, &(t, e, ls)) in keys.iter().enumerate() {
+            assert_eq!(kept.get(t, e, ls), None);
+            kept.insert(t, e, ls, round * 100 + i as u32);
+        }
+        for (i, &(t, e, ls)) in keys.iter().enumerate() {
+            assert_eq!(kept.get(t, e, ls), Some(round * 100 + i as u32));
+        }
+        kept.clear();
+    }
+}
+
 pub struct Worker {
     pub env: &'static Env<'static>,
     pub m: u32,
@@ -1430,7 +1480,7 @@ pub struct Worker {
     /// with the count, and when `cgen` moves from `canon_gen`)
     canon_lost: u32,
     canon_gen: u32,
-    canon_own: FxHashMap<(u32, u32, u32), V>,
+    canon_own: CanonKept,
     /// slot masks of the direct-mapped tables, sized per session (`dm_shift`)
     dmm: DmMasks,
     /// Inference front: (term, environment, levels, generation, type,
@@ -2528,7 +2578,7 @@ impl Worker {
         self.p1_active = false;
         if self.canon_lost != 0 {
             self.canon_lost = 0;
-            clear_map!(self.canon_own);
+            self.canon_own.clear();
         }
         if self.p2_on {
         }
@@ -4559,17 +4609,17 @@ impl Worker {
     #[inline(never)]
     fn canon_kept(&mut self, t: u32, env: u32, ls: u32) -> Option<V> {
         if self.canon_gen != self.cgen {
-            clear_map!(self.canon_own);
+            self.canon_own.clear();
             self.canon_gen = self.cgen;
         }
-        self.canon_own.get(&(t, env, ls)).copied()
+        self.canon_own.get(t, env, ls)
     }
 
     #[cold]
     #[inline(never)]
     fn canon_keep(&mut self, t: u32, env: u32, ls: u32, v: V) {
         if self.canon_gen == self.cgen {
-            self.canon_own.insert((t, env, ls), v);
+            self.canon_own.insert(t, env, ls, v);
         }
     }
 
