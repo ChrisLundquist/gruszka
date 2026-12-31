@@ -1023,19 +1023,22 @@ impl Worker {
         Ok(true)
     }
 
-    /// A closure argument as its replaced value.
+    /// A closure argument as its replaced value. Lean reduces the head of
+    /// the field, never an argument: an occurrence the steps taken here drop
+    /// (`p (let x := List T; Nat)`) is still in Lean's, so the argument then
+    /// stays the closure.
     fn r_arg(&mut self, ind: &Ind, a: Ent) -> R<V> {
         match a {
             Ent::Val(v) => Ok(v),
             Ent::Beta(c) => {
                 if self.has_site(ind, c, 0)? {
                     match self.lean_head(ind, c, Vec::new(), false)? {
-                        Rh::Val(v) => Ok(v),
+                        Rh::Val(v) if self.occ_val(v, &ind.canon)? => return Ok(v),
+                        Rh::Val(_) => {}
                         Rh::Pi(..) => unreachable!(),
                     }
-                } else {
-                    self.cl_plain(c)
                 }
+                self.cl_plain(c)
             }
         }
     }
