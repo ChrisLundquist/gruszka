@@ -1,0 +1,56 @@
+diff --git a/src/kernel/induct.rs b/src/kernel/induct.rs
+index c12670c..93a9c16 100644
+--- a/src/kernel/induct.rs
++++ b/src/kernel/induct.rs
+@@ -1862,7 +1862,7 @@ impl Worker {
+             q += 1;
+         }
+         let naux = (ind.types.len() - types.len()) as u32;
+-        if nnested_claim.iter().any(|&x| x != naux) {
++        if std::env::var_os("AUDIT_FACTS").is_none() && nnested_claim.iter().any(|&x| x != naux) {
+             return reject("numNested does not match the nested occurrences");
+         }
+         // auxiliary types live in the block's universe
+@@ -2019,7 +2019,7 @@ impl Worker {
+         }
+         for &r in &types {
+             let CKind::Induct { is_rec: ir, is_reflexive: rf, .. } = self.ci(r).kind else { unreachable!() };
+-            if ir != is_rec || rf.is_some_and(|rf| rf != is_reflexive) {
++            if std::env::var_os("AUDIT_FACTS").is_none() && (ir != is_rec || rf.is_some_and(|rf| rf != is_reflexive)) {
+                 return reject("isRec / isReflexive do not match the declaration");
+             }
+         }
+diff --git a/src/kernel/mod.rs b/src/kernel/mod.rs
+index 137e511..12fc012 100644
+--- a/src/kernel/mod.rs
++++ b/src/kernel/mod.rs
+@@ -1407,6 +1407,16 @@ pub fn run() {
+                                     (ST_DECLINE, Some(format!("internal error: {m}")))
+                                 }
+                             };
++                            // local fuzzing only: every declaration's verdict, none stops the run
++                            if std::env::var_os("AUDIT").is_some() {
++                                let (first, _) = env.decl_rows[d];
++                                println!("AUD\t{}\t{}\t{}", env.name_str(env.consts.name(first)), match st { ST_OK => "ok", ST_REJECT => "rej", ST_DECLINE => "dec", _ => "cancel" }, msg.clone().unwrap_or_default().replace('\n', " "));
++                                if st != ST_OK { w.sess_end = true; }
++                                status[d].store(ST_OK, Ordering::Relaxed);
++                                done.fetch_add(1, Ordering::Relaxed);
++                                running[wi].store(u32::MAX, Ordering::Relaxed);
++                                continue;
++                            }
+                             if st == ST_REJECT || st == ST_DECLINE {
+                                 let before = first_fail.fetch_min(d32, Ordering::Relaxed);
+                                 let msg = msg.unwrap();
+diff --git a/src/kernel/tc.rs b/src/kernel/tc.rs
+index 12c0478..d58218c 100644
+--- a/src/kernel/tc.rs
++++ b/src/kernel/tc.rs
+@@ -1490,7 +1490,7 @@ pub struct Worker {
+     /// the declaration checked last in this session (u32::MAX: none)
+     sess_last: u32,
+     /// the session must end before the next declaration
+-    sess_end: bool,
++    pub sess_end: bool,
+     /// the current declaration runs in the scratch arena
+     scratch: bool,
+     /// milestone 29: the declaration type whose Pi telescope is about to be
